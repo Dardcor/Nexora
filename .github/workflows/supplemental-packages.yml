@@ -1,0 +1,467 @@
+name: Build supplemental release packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag
+        required: true
+        default: v0.1.0
+        type: string
+      replace_existing:
+        description: Replace assets when rebuilding the same release tag
+        required: false
+        default: false
+        type: boolean
+      reuse_run_id:
+        description: Completed supplemental run with successful Windows, Linux and Android artifacts
+        required: false
+        type: string
+      apple_run_id:
+        description: Completed supplemental run with successful Apple artifacts
+        required: false
+        type: string
+      macos_runner:
+        description: macOS runner for packaging and the native iOS simulator build
+        required: true
+        default: macos-15
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - name: Validate release tag
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          path: source
+          persist-credentials: false
+      - name: Verify published release and source version
+        id: source
+        run: |
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" > release.json
+          jq -e '.draft == false and .prerelease == false' release.json > /dev/null
+          version="$(awk -F '"' '/^version = / {print $2; exit}' source/Cargo.toml)"
+          test "$RELEASE_TAG" = "v$version"
+          echo "sha=$(git -C source rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Verify reusable build provenance
+        if: inputs.reuse_run_id != ''
+        env:
+          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          [[ "$REUSE_RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$REUSE_RUN_ID" > "$RUNNER_TEMP/run.json"
+          jq -e '.status == "completed" and .event == "workflow_dispatch" and (.path | startswith(".github/workflows/supplemental-packages.yml"))' "$RUNNER_TEMP/run.json" > /dev/null
+          gh api "repos/$GH_REPO/actions/runs/$REUSE_RUN_ID/jobs?per_page=100" > "$RUNNER_TEMP/jobs.json"
+          for name in prepare windows-arm windows-installers linux-arm android; do
+            jq -e --arg name "$name" '.jobs[] | select(.name == $name and .conclusion == "success")' "$RUNNER_TEMP/jobs.json" > /dev/null
+          done
+          for arch in x64 arm64; do
+            jq -e --arg prefix "rpm ($arch," '.jobs[] | select((.name | startswith($prefix)) and .conclusion == "success")' "$RUNNER_TEMP/jobs.json" > /dev/null
+          done
+          job="$(jq -r '.jobs[] | select(.name == "prepare") | .id' "$RUNNER_TEMP/jobs.json")"
+          gh api --allow-escape-sequences "repos/$GH_REPO/actions/jobs/$job/logs" > "$RUNNER_TEMP/prepare.log"
+          grep -F "RELEASE_TAG: $RELEASE_TAG" "$RUNNER_TEMP/prepare.log" > /dev/null
+          grep -F "$SOURCE_SHA" "$RUNNER_TEMP/prepare.log" > /dev/null
+      - name: Verify reusable Apple build provenance
+        if: inputs.apple_run_id != ''
+        env:
+          APPLE_RUN_ID: ${{ inputs.apple_run_id }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          [[ "$APPLE_RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$APPLE_RUN_ID" > "$RUNNER_TEMP/apple-run.json"
+          jq -e '.status == "completed" and .event == "workflow_dispatch" and (.path | startswith(".github/workflows/supplemental-packages.yml"))' "$RUNNER_TEMP/apple-run.json" > /dev/null
+          gh api "repos/$GH_REPO/actions/runs/$APPLE_RUN_ID/jobs?per_page=100" > "$RUNNER_TEMP/apple-jobs.json"
+          for name in prepare macos-universal; do
+            jq -e --arg name "$name" '.jobs[] | select(.name == $name and .conclusion == "success")' "$RUNNER_TEMP/apple-jobs.json" > /dev/null
+          done
+          job="$(jq -r '.jobs[] | select(.name == "prepare") | .id' "$RUNNER_TEMP/apple-jobs.json")"
+          gh api --allow-escape-sequences "repos/$GH_REPO/actions/jobs/$job/logs" > "$RUNNER_TEMP/apple-prepare.log"
+          grep -F "RELEASE_TAG: $RELEASE_TAG" "$RUNNER_TEMP/apple-prepare.log" > /dev/null
+          grep -F "$SOURCE_SHA" "$RUNNER_TEMP/apple-prepare.log" > /dev/null
+
+  windows-arm:
+    needs: prepare
+    if: inputs.reuse_run_id == ''
+    runs-on: windows-11-vs2026-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - name: Test and build Windows ARM64
+        run: |
+          cargo test --locked --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory output | Out-Null
+          Copy-Item target/aarch64-pc-windows-msvc/release/nexora.exe output/nexora-windows-arm64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64
+          path: output/nexora-windows-arm64.exe
+          if-no-files-found: error
+
+  linux-arm:
+    needs: prepare
+    if: inputs.reuse_run_id == ''
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Install WebKitGTK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Test and package Linux ARM64
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cargo test --locked --target aarch64-unknown-linux-gnu
+          cargo build --locked --release --target aarch64-unknown-linux-gnu
+          install -Dm755 target/aarch64-unknown-linux-gnu/release/nexora pkg/usr/bin/nexora
+          install -Dm644 packaging/nexora.desktop pkg/usr/share/applications/com.dardcor.nexora.desktop
+          install -Dm644 assets/icon-256.png pkg/usr/share/icons/hicolor/256x256/apps/com.dardcor.nexora.png
+          mkdir -p pkg/DEBIAN output
+          printf 'Package: nexora\nVersion: %s\nArchitecture: arm64\nMaintainer: Nexora project\nDepends: libgtk-3-0, libwebkit2gtk-4.1-0\nDescription: Nexora browser\n' "$VERSION" > pkg/DEBIAN/control
+          dpkg-deb --root-owner-group --build pkg output/nexora-linux-arm64.deb
+          dpkg-deb --info output/nexora-linux-arm64.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64
+          path: output/nexora-linux-arm64.deb
+          if-no-files-found: error
+
+  android:
+    needs: prepare
+    if: inputs.reuse_run_id == ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
+          test -x "$sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+      - name: Build all Android ABIs
+        working-directory: source/android/native
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          cargo install --locked --version 4.1.2 cargo-ndk
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 -P 26 -o ../app/src/main/jniLibs build --locked --release
+      - name: Verify original version and build universal APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          test -n "$ANDROID_KEYSTORE_PASSWORD"
+          test -n "$ANDROID_KEY_ALIAS"
+          test -n "$ANDROID_KEY_PASSWORD"
+          original="$RUNNER_TEMP/original"
+          mkdir -p "$original" output
+          gh release download "$RELEASE_TAG" --pattern nexora-android.apk --dir "$original"
+          python3 packaging/verify-release-assets.py --release "$RELEASE_TAG" "$original" nexora-android.apk
+          aapt="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          code="$("$aapt" dump badging "$original/nexora-android.apk" | sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)"
+          [[ "$code" =~ ^[0-9]+$ ]]
+          export NEXORA_VERSION_CODE="$code"
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/nexora-signing.jks"
+          umask 077
+          trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          cp android/app/build.gradle source/android/app/build.gradle
+          gradle -p source/android --no-daemon -PuniversalAbis :app:assembleRelease
+          cp source/android/app/build/outputs/apk/release/app-release.apk output/nexora-android-universal.apk
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          original_cert="$("$signer" verify --print-certs "$original/nexora-android.apk" | grep 'Signer #1 certificate SHA-256 digest:')"
+          new_cert="$("$signer" verify --print-certs output/nexora-android-universal.apk | grep 'Signer #1 certificate SHA-256 digest:')"
+          test "$original_cert" = "$new_cert"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 output/nexora-android-universal.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-universal
+          path: output/nexora-android-universal.apk
+          if-no-files-found: error
+
+  windows-installers:
+    needs: [prepare, windows-arm]
+    if: inputs.reuse_run_id == ''
+    runs-on: windows-latest
+    env:
+      NEXORA_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-arm64
+          path: dist
+      - name: Prepare installer inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download $env:RELEASE_TAG --pattern nexora-windows-x64.exe --dir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python packaging/verify-release-assets.py --release $env:RELEASE_TAG dist nexora-windows-x64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile dist/MicrosoftEdgeWebView2Setup.exe
+          $signature = Get-AuthenticodeSignature dist/MicrosoftEdgeWebView2Setup.exe
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+            throw 'WebView2 bootstrapper signature could not be verified.'
+          }
+          $paths = @("${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "${env:ProgramFiles}\Inno Setup *\ISCC.exe")
+          $compiler = Get-ChildItem -Path $paths -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $compiler) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $compiler = Get-ChildItem -Path $paths -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          }
+          if (-not $compiler) { throw 'Inno Setup compiler not found.' }
+          & $compiler.FullName packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $compiler.FullName /DARM64 packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item dist/nexora-windows-x64-setup.exe,dist/nexora-windows-arm64-setup.exe | Out-Null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: dist/nexora-*-setup.exe
+          if-no-files-found: error
+
+  rpm:
+    needs: [prepare, linux-arm]
+    if: inputs.reuse_run_id == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-22.04 }
+          - { arch: arm64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        if: matrix.arch == 'arm64'
+        with:
+          name: linux-arm64
+          path: rpm-input
+      - name: Package and verify Fedora RPM
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p rpm-input rpm-work output
+          if [[ "$ARCH" == x64 ]]; then
+            gh release download "$RELEASE_TAG" --pattern nexora-linux-x64.deb --dir rpm-input
+            python3 packaging/verify-release-assets.py --release "$RELEASE_TAG" rpm-input nexora-linux-x64.deb
+          fi
+          dpkg-deb -x "rpm-input/nexora-linux-$ARCH.deb" rpm-work/root
+          cp packaging/nexora.spec LICENSE-MIT rpm-work/
+          docker run --rm -e NEXORA_VERSION="$VERSION" -e NEXORA_ARCH="$ARCH" -v "$PWD/rpm-work:/work" fedora:44 bash -euc '
+            dnf -y install rpm-build redhat-rpm-config binutils
+            rpmbuild -bb --define "_topdir /tmp/rpmbuild" --define "nexora_version $NEXORA_VERSION" --define "source_dir /work" /work/nexora.spec
+            package="$(find /tmp/rpmbuild/RPMS -name "*.rpm" -print -quit)"
+            test -n "$package"
+            cp "$package" "/work/nexora-linux-fedora-$NEXORA_ARCH.rpm"
+            dnf -y install "/work/nexora-linux-fedora-$NEXORA_ARCH.rpm"
+            if ldd /usr/bin/nexora | grep -q "not found"; then exit 1; fi
+          '
+          cp "rpm-work/nexora-linux-fedora-$ARCH.rpm" output/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm-${{ matrix.arch }}
+          path: output/*.rpm
+          if-no-files-found: error
+
+  macos-universal:
+    needs: prepare
+    if: inputs.apple_run_id == ''
+    runs-on: ${{ inputs.macos_runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - name: Create universal macOS packages
+        run: |
+          work="$(mktemp -d "$RUNNER_TEMP/nexora-macos.XXXXXX")"
+          mkdir -p "$work/download" "$work/arm" "$work/intel" "$work/image" output
+          gh release download "$RELEASE_TAG" --pattern nexora-macos-arm64.dmg --pattern nexora-macos-x64.dmg --dir "$work/download"
+          python3 packaging/verify-release-assets.py --release "$RELEASE_TAG" "$work/download" nexora-macos-arm64.dmg nexora-macos-x64.dmg
+          trap 'hdiutil detach "$work/arm" >/dev/null 2>&1 || true; hdiutil detach "$work/intel" >/dev/null 2>&1 || true' EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "$work/arm" "$work/download/nexora-macos-arm64.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$work/intel" "$work/download/nexora-macos-x64.dmg"
+          ditto "$work/arm/Nexora.app" "$work/image/Nexora.app"
+          binary="$work/image/Nexora.app/Contents/MacOS/nexora"
+          lipo -create "$work/arm/Nexora.app/Contents/MacOS/nexora" "$work/intel/Nexora.app/Contents/MacOS/nexora" -output "$work/universal"
+          cp "$work/universal" "$binary"
+          chmod 755 "$binary"
+          lipo "$binary" -verify_arch arm64 x86_64
+          codesign --force --sign - "$work/image/Nexora.app"
+          codesign --verify --strict "$work/image/Nexora.app"
+          ln -s /Applications "$work/image/Applications"
+          hdiutil create -volname Nexora -srcfolder "$work/image" -ov -format UDZO output/nexora-macos-universal.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: output/nexora-macos-universal.dmg
+          if-no-files-found: error
+
+      - uses: dtolnay/rust-toolchain@stable
+      - run: brew install xcodegen
+      - name: Build unsigned device package
+        working-directory: source/ios
+        run: |
+          bash build-rust.sh device
+          xcodegen generate
+          xcodebuild -project Nexora.xcodeproj -scheme Nexora -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO -derivedDataPath build-device build
+          mkdir -p "$RUNNER_TEMP/Payload" "$GITHUB_WORKSPACE/output"
+          ditto build-device/Build/Products/Release-iphoneos/Nexora.app "$RUNNER_TEMP/Payload/Nexora.app"
+          ditto -c -k --keepParent "$RUNNER_TEMP/Payload" "$GITHUB_WORKSPACE/output/nexora-ios-unsigned-development.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-development
+          path: output/nexora-ios-unsigned-development.ipa
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, windows-arm, windows-installers, linux-arm, rpm, android, macos-universal]
+    if: always() && needs.prepare.result == 'success' && (inputs.apple_run_id != '' || needs.macos-universal.result == 'success') && (inputs.reuse_run_id != '' || (needs.windows-arm.result == 'success' && needs.windows-installers.result == 'success' && needs.linux-arm.result == 'success' && needs.rpm.result == 'success' && needs.android.result == 'success'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        if: inputs.apple_run_id == ''
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Download verified reusable artifacts
+        if: inputs.reuse_run_id != ''
+        env:
+          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: |
+          for artifact in windows-arm64 windows-installers linux-arm64 rpm-x64 rpm-arm64 android-universal; do
+            gh run download "$REUSE_RUN_ID" --name "$artifact" --dir dist
+          done
+      - name: Download verified Apple artifacts
+        if: inputs.apple_run_id != ''
+        env:
+          APPLE_RUN_ID: ${{ inputs.apple_run_id }}
+        run: |
+          for artifact in macos-universal ios-development; do
+            gh run download "$APPLE_RUN_ID" --name "$artifact" --dir dist
+          done
+      - name: Publish verified additions
+        env:
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          REPLACE_EXISTING: ${{ inputs.replace_existing }}
+          REUSED_DESKTOP_RUN: ${{ inputs.reuse_run_id }}
+          REUSED_APPLE_RUN: ${{ inputs.apple_run_id }}
+        run: |
+          cd dist
+          files=(nexora-windows-arm64.exe nexora-windows-x64-setup.exe nexora-windows-arm64-setup.exe nexora-linux-arm64.deb nexora-linux-fedora-x64.rpm nexora-linux-fedora-arm64.rpm nexora-macos-universal.dmg nexora-android-universal.apk nexora-ios-unsigned-development.ipa)
+          for file in "${files[@]}"; do
+            test -s "$file"
+          done
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release.json"
+          jq -e '.draft == false' "$RUNNER_TEMP/release.json" > /dev/null
+          for file in "${files[@]}"; do
+            existing="$(jq -r --arg name "$file" '.assets[] | select(.name == $name) | .digest // "unknown"' "$RUNNER_TEMP/release.json")"
+            if [[ -n "$existing" && "$REPLACE_EXISTING" != true ]]; then
+              actual="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
+              test "$existing" = "$actual"
+            fi
+          done
+          for file in "${files[@]}"; do
+            existing="$(jq -r --arg name "$file" '.assets[] | select(.name == $name) | .name' "$RUNNER_TEMP/release.json")"
+            if [[ -z "$existing" ]]; then
+              gh release upload "$RELEASE_TAG" "$file"
+            elif [[ "$REPLACE_EXISTING" == true ]]; then
+              gh release upload "$RELEASE_TAG" "$file" --clobber
+            fi
+          done
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release.json"
+          gh release view "$RELEASE_TAG" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          python3 - "$RUNNER_TEMP/notes.md" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          notes = Path(sys.argv[1])
+          text = notes.read_text(encoding="utf-8")
+          text = re.sub(r"(?ms)^## (?:Additional downloads|SHA-256|Build provenance)\n.*?(?=^## |\Z)", "", text)
+          notes.write_text(text.rstrip() + "\n", encoding="utf-8")
+          PY
+          base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$RELEASE_TAG"
+          cat >> "$RUNNER_TEMP/notes.md" <<EOF
+
+          ## Additional downloads
+
+          - **Windows** — [x64 setup]($base/nexora-windows-x64-setup.exe), [ARM64 setup]($base/nexora-windows-arm64-setup.exe), [ARM64 portable EXE]($base/nexora-windows-arm64.exe). Setup can install WebView2 when needed. Windows packages are unsigned.
+          - **Linux** — [ARM64 Debian]($base/nexora-linux-arm64.deb), [Fedora x64 RPM]($base/nexora-linux-fedora-x64.rpm), [Fedora ARM64 RPM]($base/nexora-linux-fedora-arm64.rpm). Fedora packages are built and checked on Fedora 44.
+          - **macOS** — [Universal DMG]($base/nexora-macos-universal.dmg) for Apple Silicon and Intel. It uses ad hoc signing and lacks notarization.
+          - **Android** — [Universal signed APK]($base/nexora-android-universal.apk) for ARM64, ARMv7, x86_64 and x86. It uses the same signing key and version code as the original APK.
+          - **iPhone and iPad developers** — [Unsigned device IPA]($base/nexora-ios-unsigned-development.ipa). Device installation requires Apple signing and provisioning.
+          EOF
+          printf '\n## SHA-256\n\n```sha256\n' >> "$RUNNER_TEMP/notes.md"
+          jq -er '[.assets[] | select(.name | startswith("nexora-"))] | if all(.[]; (.digest // "" | test("^sha256:[a-f0-9]{64}$"))) then .[] | "\(.digest[7:])  \(.name)" else error("Missing asset digest") end' "$RUNNER_TEMP/release.json" | sort >> "$RUNNER_TEMP/notes.md"
+          printf '```\n\n## Build provenance\n\n```text\nRelease: %s\nSource commit: %s\nWorkflow: %s/%s/actions/runs/%s\n' "$RELEASE_TAG" "$SOURCE_SHA" "$GITHUB_SERVER_URL" "$GH_REPO" "$GITHUB_RUN_ID" >> "$RUNNER_TEMP/notes.md"
+          if [[ -n "$REUSED_DESKTOP_RUN" ]]; then
+            printf 'Reused desktop and Android builds: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GH_REPO" "$REUSED_DESKTOP_RUN" >> "$RUNNER_TEMP/notes.md"
+          fi
+          if [[ -n "$REUSED_APPLE_RUN" ]]; then
+            printf 'Reused Apple builds: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GH_REPO" "$REUSED_APPLE_RUN" >> "$RUNNER_TEMP/notes.md"
+          fi
+          printf '```\n' >> "$RUNNER_TEMP/notes.md"
+          gh release edit "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"

@@ -1,0 +1,226 @@
+use crate::commands::BrowserAction;
+use nexora::{
+    navigation::{enforce_https, is_web_url},
+    security::NexoraSecurityManager,
+    vault::NexoraDatabase,
+};
+use std::{error::Error, sync::Arc};
+use tao::{event_loop::EventLoopProxy, window::Window};
+use wry::{Rect, WebContext, WebView, WebViewBuilder};
+
+pub struct Services {
+    pub proxy: EventLoopProxy<BrowserAction>,
+    pub security: Arc<NexoraSecurityManager>,
+    pub db: Arc<NexoraDatabase>,
+}
+
+pub fn storage_view(
+    window: &Window,
+    context: &mut WebContext,
+    private: bool,
+    db: &NexoraDatabase,
+) -> Result<WebView, Box<dyn Error>> {
+    let view = WebViewBuilder::with_web_context(context)
+        .with_visible(false)
+        .with_incognito(private)
+        .with_url("about:blank");
+    #[cfg(target_os = "windows")]
+    let view = {
+        use wry::WebViewBuilderExtWindows;
+        view.with_additional_browser_args("")
+            .with_browser_extensions_enabled(!private)
+    };
+    #[cfg(target_os = "macos")]
+    let view = {
+        use sha2::{Digest, Sha256};
+        use wry::WebViewBuilderExtDarwin;
+        if !private {
+            if let Some(profile) = db.get_active_profile()? {
+                let digest = Sha256::digest(profile.id.as_bytes());
+                view.with_data_store_identifier(digest[..16].try_into()?)
+            } else {
+                view
+            }
+        } else {
+            view
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = db;
+    let view = view.build_as_child(window)?;
+    #[cfg(target_os = "windows")]
+    {
+        if private && !crate::native_windows::is_private(&view) {
+            return Err("The web engine does not support private browsing".into());
+        }
+        crate::native_windows::set_reputation_checking(
+            &view,
+            !private && db.get_setting("online_reputation", "false") == "true",
+        )?;
+    }
+    Ok(view)
+}
+
+pub fn create(
+    window: &Window,
+    id: &str,
+    url: &str,
+    context: &mut WebContext,
+    private: bool,
+    bounds: Rect,
+    services: Services,
+) -> Result<WebView, Box<dyn Error>> {
+    let Services {
+        proxy,
+        security,
+        db,
+    } = services;
+    if !is_web_url(url) {
+        return Err("Unsupported web address".into());
+    }
+    let nav_id = id.to_owned();
+    let nav_proxy = proxy.clone();
+    let nav_db = Arc::clone(&db);
+    let load_id = id.to_owned();
+    let load_proxy = proxy.clone();
+    let title_id = id.to_owned();
+    let title_proxy = proxy.clone();
+    let popup_proxy = proxy.clone();
+    let download_db = Arc::clone(&db);
+    let finish_db = Arc::clone(&db);
+    let download_id = id.to_owned();
+    let download_proxy = proxy.clone();
+    let finish_id = id.to_owned();
+    let finish_proxy = proxy.clone();
+    let nav_security = Arc::clone(&security);
+    let view = WebViewBuilder::with_web_context(context)
+        .with_bounds(bounds)
+        .with_incognito(private)
+        .with_visible(false)
+        .with_devtools(true)
+        .with_url("about:blank")
+        .with_new_window_req_handler(move |url| {
+            if is_web_url(&url) {
+                let _ = popup_proxy.send_event(BrowserAction::OpenLink(url));
+            }
+            false
+        })
+        .with_navigation_handler(move |url| {
+            if url == "about:blank" {
+                return true;
+            }
+            if !is_web_url(&url) || nav_security.shield.should_block_for_site(&url, &url) {
+                return false;
+            }
+            let https_only = nav_db.get_setting("https_only", "true") == "true";
+            if url.starts_with("http:") {
+                if let Some(secure) =
+                    enforce_https(&url, https_only).filter(|u| u.starts_with("https:"))
+                {
+                    let _ = nav_proxy.send_event(BrowserAction::NavigateTab {
+                        id: nav_id.clone(),
+                        url: secure,
+                    });
+                    return false;
+                }
+            }
+            let _ = nav_proxy.send_event(BrowserAction::TabNavigated {
+                tab_id: nav_id.clone(),
+                url,
+            });
+            true
+        })
+        .with_on_page_load_handler(move |event, url| {
+            if matches!(event, wry::PageLoadEvent::Finished) && is_web_url(&url) {
+                let _ = load_proxy.send_event(BrowserAction::TabLoadFinished {
+                    tab_id: load_id.clone(),
+                    url,
+                });
+            }
+        })
+        .with_document_title_changed_handler(move |title| {
+            let _ = title_proxy.send_event(BrowserAction::TabTitleChanged {
+                tab_id: title_id.clone(),
+                title,
+            });
+        })
+        .with_download_started_handler(move |url, path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("download");
+            let target = crate::downloads::unique_download(
+                &crate::downloads::download_dir(&download_db),
+                name,
+            );
+            *path = target.clone();
+            let _ = download_db.record_download(
+                &uuid::Uuid::new_v4().to_string(),
+                &target.file_name().unwrap_or_default().to_string_lossy(),
+                &url,
+                &target.to_string_lossy(),
+                "downloading",
+            );
+            let _ = download_proxy.send_event(BrowserAction::DownloadActivity {
+                tab_id: download_id.clone(),
+                active: true,
+            });
+            true
+        })
+        .with_download_completed_handler(move |_, path, success| {
+            if let Some(path) = path {
+                let size = std::fs::metadata(&path).map_or(0, |m| m.len() as i64);
+                let _ = finish_db.update_download_status(
+                    &path.to_string_lossy(),
+                    if success { "completed" } else { "failed" },
+                    size,
+                );
+            }
+            let _ = finish_proxy.send_event(BrowserAction::DownloadActivity {
+                tab_id: finish_id.clone(),
+                active: false,
+            });
+        });
+    #[cfg(target_os = "windows")]
+    let view = {
+        use wry::WebViewBuilderExtWindows;
+        view.with_additional_browser_args("")
+            .with_browser_extensions_enabled(!private)
+    };
+    #[cfg(target_os = "macos")]
+    let view = {
+        use sha2::{Digest, Sha256};
+        use wry::WebViewBuilderExtDarwin;
+        let view = if !private {
+            if let Some(profile) = db.get_active_profile()? {
+                let digest = Sha256::digest(profile.id.as_bytes());
+                view.with_data_store_identifier(digest[..16].try_into()?)
+            } else {
+                view
+            }
+        } else {
+            view
+        };
+        view.build_as_child(window)?
+    };
+    #[cfg(not(target_os = "macos"))]
+    let view = view.build_as_child(window)?;
+    #[cfg(target_os = "windows")]
+    {
+        if private && !crate::native_windows::is_private(&view) {
+            return Err("The web engine does not support private browsing".into());
+        }
+        crate::native_windows::disable_engine_autofill(&view)?;
+        crate::native_windows::set_reputation_checking(
+            &view,
+            !private && db.get_setting("online_reputation", "false") == "true",
+        )?;
+        crate::native_windows::watch_navigation(&view, id, proxy.clone())?;
+        crate::native_windows::watch_shortcuts(&view, id, proxy.clone())?;
+        crate::native_windows::watch_media(&view, id, proxy.clone());
+        crate::native_windows::watch_resources(&view, id, Arc::clone(&security), proxy.clone())?;
+        crate::native_windows::watch_permissions(&view, security, db, proxy)?;
+    }
+    view.load_url(url)?;
+    Ok(view)
+}

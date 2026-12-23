@@ -1,0 +1,62 @@
+plugins {
+    id 'com.android.application'
+}
+
+def keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+def signingValues = [keystorePath, System.getenv("ANDROID_KEYSTORE_PASSWORD"),
+                     System.getenv("ANDROID_KEY_ALIAS"), System.getenv("ANDROID_KEY_PASSWORD")]
+if (signingValues.any() && !signingValues.every()) {
+    throw new GradleException("Provide all four Android signing variables or leave all four unset.")
+}
+
+def cargoVersion = (rootProject.file('../Cargo.toml').text =~ /(?m)^version\s*=\s*"([^"]+)"/)[0][1]
+def supportedAbis = ['arm64-v8a', 'x86_64']
+if (providers.gradleProperty('universalAbis').isPresent()) {
+    supportedAbis.addAll(['armeabi-v7a', 'x86'])
+}
+android {
+    namespace 'com.dardcor.nexora'
+    compileSdk 35
+    ndkVersion "28.2.13676358"
+    defaultConfig {
+        applicationId "com.dardcor.nexora"
+        minSdk 26
+        targetSdk 35
+        versionCode = (System.getenv("NEXORA_VERSION_CODE") ?: "1").toInteger()
+        versionName = System.getenv("NEXORA_VERSION_NAME") ?: cargoVersion
+        ndk { abiFilters.addAll(supportedAbis) }
+    }
+    signingConfigs {
+        if (keystorePath) {
+            release {
+                storeFile file(keystorePath)
+                storePassword signingValues[1]
+                keyAlias signingValues[2]
+                keyPassword signingValues[3]
+            }
+        }
+    }
+    buildTypes {
+        debug { applicationIdSuffix ".debug" }
+        release {
+            if (keystorePath) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+tasks.register("checkRustLibraries") {
+    doLast {
+        supportedAbis.each { abi ->
+            if (!file("src/main/jniLibs/${abi}/libnexora_android.so").isFile()) {
+                throw new GradleException("Missing Rust library for ${abi}. Run cargo ndk as described in android/README.md.")
+            }
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'checkRustLibraries' }

@@ -1,0 +1,4 @@
+/native/target/
+/build/
+/*.xcodeproj/
+/.DS_Store

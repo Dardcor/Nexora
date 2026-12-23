@@ -1,0 +1,229 @@
+use crate::navigation::{internal_page, is_web_url};
+use crate::vault::OpenTabRecord;
+use chrono::Utc;
+use std::collections::HashSet;
+use uuid::Uuid;
+
+pub struct TabManager {
+    profile_id: String,
+    tabs: Vec<OpenTabRecord>,
+}
+
+impl TabManager {
+    pub fn new(profile_id: &str) -> Self {
+        let mut manager = Self {
+            profile_id: profile_id.to_owned(),
+            tabs: Vec::new(),
+        };
+        manager.create("nexora://home", "Nexora Home", None);
+        manager
+    }
+
+    pub fn restore(profile_id: &str, mut tabs: Vec<OpenTabRecord>) -> Self {
+        let mut ids = HashSet::new();
+        tabs.retain(|tab| {
+            tab.profile_id == profile_id
+                && !tab.id.is_empty()
+                && tab.id.len() <= 128
+                && !tab.id.chars().any(char::is_control)
+                && (internal_page(&tab.url) || is_web_url(&tab.url))
+                && ids.insert(tab.id.clone())
+        });
+        if tabs.is_empty() {
+            return Self::new(profile_id);
+        }
+        tabs.sort_by_key(|tab| tab.tab_order);
+        let active = tabs.iter().position(|tab| tab.is_active).unwrap_or(0);
+        let active_id = tabs[active].id.clone();
+        tabs.sort_by_key(|tab| !tab.pinned);
+        for (index, tab) in tabs.iter_mut().enumerate() {
+            tab.is_active = tab.id == active_id;
+            tab.tab_order = index as i32;
+        }
+        Self {
+            profile_id: profile_id.to_owned(),
+            tabs,
+        }
+    }
+
+    pub fn records(&self) -> &[OpenTabRecord] {
+        &self.tabs
+    }
+
+    pub fn active_id(&self) -> &str {
+        &self.tabs.iter().find(|tab| tab.is_active).unwrap().id
+    }
+
+    pub fn create(&mut self, url: &str, title: &str, after: Option<&str>) -> String {
+        let id = Uuid::new_v4().to_string();
+        let index = after
+            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+            .map_or(self.tabs.len(), |index| index + 1);
+        let index = index.max(self.tabs.iter().take_while(|tab| tab.pinned).count());
+        for tab in &mut self.tabs {
+            tab.is_active = false;
+        }
+        self.tabs.insert(
+            index,
+            OpenTabRecord {
+                id: id.clone(),
+                profile_id: self.profile_id.clone(),
+                url: url.to_owned(),
+                title: title.to_owned(),
+                favicon: String::new(),
+                pinned: false,
+                tab_order: 0,
+                group_id: None,
+                is_active: true,
+                created_at: Utc::now().timestamp_millis(),
+            },
+        );
+        self.renumber();
+        id
+    }
+
+    pub fn select(&mut self, id: &str) -> bool {
+        if !self.tabs.iter().any(|tab| tab.id == id) {
+            return false;
+        }
+        for tab in &mut self.tabs {
+            tab.is_active = tab.id == id;
+        }
+        true
+    }
+
+    pub fn close(&mut self, id: &str) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        let was_active = self.tabs.remove(index).is_active;
+        if was_active {
+            let next = index.saturating_sub(1).min(self.tabs.len() - 1);
+            self.tabs[next].is_active = true;
+        }
+        self.renumber();
+        true
+    }
+
+    pub fn move_to(&mut self, id: &str, index: usize) -> bool {
+        let Some(old) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        let tab = self.tabs.remove(old);
+        let pinned_count = self.tabs.iter().take_while(|tab| tab.pinned).count();
+        let index = if tab.pinned {
+            index.min(pinned_count)
+        } else {
+            index.clamp(pinned_count, self.tabs.len())
+        };
+        self.tabs.insert(index, tab);
+        self.renumber();
+        true
+    }
+
+    pub fn set_pinned(&mut self, id: &str, pinned: bool) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        if self.tabs[index].pinned == pinned {
+            return false;
+        }
+        let mut tab = self.tabs.remove(index);
+        tab.pinned = pinned;
+        let boundary = self.tabs.iter().take_while(|tab| tab.pinned).count();
+        self.tabs.insert(boundary, tab);
+        self.renumber();
+        true
+    }
+
+    pub fn update(&mut self, id: &str, update: impl FnOnce(&mut OpenTabRecord)) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return false;
+        };
+        update(tab);
+        true
+    }
+
+    fn renumber(&mut self) {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            tab.tab_order = index as i32;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_unique_ids_and_selects_the_new_tab() {
+        let mut tabs = TabManager::new("profile");
+        let first = tabs.active_id().to_owned();
+        let second = tabs.create("https://example.org/", "Example", None);
+        assert_ne!(first, second);
+        assert_eq!(tabs.active_id(), second);
+        assert_eq!(tabs.records().len(), 2);
+    }
+
+    #[test]
+    fn closing_active_selects_its_left_neighbor() {
+        let mut tabs = TabManager::new("profile");
+        let first = tabs.active_id().to_owned();
+        let second = tabs.create("https://example.org/", "Example", None);
+        let third = tabs.create("https://example.net/", "Other", None);
+        assert!(tabs.close(&third));
+        assert_eq!(tabs.active_id(), second);
+        assert!(tabs.close(&second));
+        assert_eq!(tabs.active_id(), first);
+        assert!(!tabs.close(&first));
+    }
+
+    #[test]
+    fn restore_preserves_order_and_rejects_duplicate_or_foreign_ids() {
+        let mut original = TabManager::new("profile");
+        original.create("https://example.org/", "Example", None);
+        let mut records = original.records().to_vec();
+        records.push(records[0].clone());
+        let mut foreign = records[0].clone();
+        foreign.id = "foreign".into();
+        foreign.profile_id = "other".into();
+        records.push(foreign);
+        let restored = TabManager::restore("profile", records);
+        assert_eq!(restored.records().len(), 2);
+        assert_eq!(restored.active_id(), original.active_id());
+    }
+
+    #[test]
+    fn moves_tabs_without_changing_the_active_tab() {
+        let mut tabs = TabManager::new("profile");
+        let first = tabs.active_id().to_owned();
+        let second = tabs.create("https://example.org/", "Example", None);
+        assert!(tabs.move_to(&second, 0));
+        assert_eq!(tabs.records()[0].id, second);
+        assert_eq!(tabs.records()[1].id, first);
+        assert_eq!(tabs.active_id(), second);
+    }
+
+    #[test]
+    fn pinned_tabs_stay_before_unpinned_tabs_when_moved() {
+        let mut tabs = TabManager::new("profile");
+        let first = tabs.active_id().to_owned();
+        let second = tabs.create("https://example.org/", "Example", None);
+        let third = tabs.create("https://example.net/", "Other", None);
+        assert!(tabs.set_pinned(&third, true));
+        assert_eq!(tabs.records()[0].id, third);
+        assert!(tabs.move_to(&first, 0));
+        assert_eq!(tabs.records()[1].id, first);
+        assert!(tabs.set_pinned(&second, true));
+        assert!(tabs.move_to(&third, usize::MAX));
+        assert_eq!(tabs.records()[0].id, second);
+        assert_eq!(tabs.records()[1].id, third);
+        assert!(tabs.set_pinned(&second, false));
+        assert_eq!(tabs.records()[0].id, third);
+        assert_eq!(tabs.records()[1].id, second);
+        assert_eq!(tabs.active_id(), third);
+    }
+}

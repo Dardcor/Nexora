@@ -1,0 +1,303 @@
+use crate::vault::NexoraDatabase;
+use parking_lot::RwLock;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use url::Url;
+
+pub struct NexoraShield {
+    blocked_domains: HashSet<String>,
+    blocked_patterns: Vec<String>,
+    pub blocked_count: AtomicUsize,
+    exceptions: RwLock<HashSet<String>>,
+    pub is_enabled: AtomicBool,
+}
+
+impl Default for NexoraShield {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NexoraShield {
+    pub fn new() -> Self {
+        let mut shield = Self {
+            blocked_domains: HashSet::with_capacity(512),
+            blocked_patterns: Vec::with_capacity(64),
+            blocked_count: AtomicUsize::new(0),
+            exceptions: RwLock::new(HashSet::new()),
+            is_enabled: AtomicBool::new(true),
+        };
+
+        shield.load_default_filter_rules();
+        shield
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.is_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.is_enabled.load(Ordering::Relaxed)
+    }
+
+    fn load_default_filter_rules(&mut self) {
+        let default_blocked = [
+            "google-analytics.com",
+            "googletagmanager.com",
+            "googlesyndication.com",
+            "doubleclick.net",
+            "googleadservices.com",
+            "pagead2.googlesyndication.com",
+            "adservice.google.com",
+            "telemetry.google.com",
+            "connect.facebook.net",
+            "pixel.facebook.com",
+            "analytics.facebook.com",
+            "graph.instagram.com",
+            "ads.twitter.com",
+            "analytics.twitter.com",
+            "ads.tiktok.com",
+            "analytics.tiktok.com",
+            "ads.linkedin.com",
+            "px.ads.linkedin.com",
+            "adnxs.com",
+            "criteo.com",
+            "criteo.net",
+            "outbrain.com",
+            "taboola.com",
+            "scorecardresearch.com",
+            "hotjar.com",
+            "clarity.ms",
+            "mixpanel.com",
+            "segment.io",
+            "amplitude.com",
+            "sentry.io",
+            "newrelic.com",
+            "quantserve.com",
+            "chartbeat.com",
+            "smartlook.com",
+            "fullstory.com",
+            "coinhive.com",
+            "coin-hive.com",
+            "crypto-loot.com",
+            "fingerprintjs.com",
+            "fpjs.sh",
+        ];
+
+        for domain in default_blocked {
+            self.blocked_domains.insert(domain.to_string());
+        }
+
+        let patterns = [
+            "/ads.js",
+            "/pagead/",
+            "/gtm.js",
+            "/analytics.js",
+            "/ga.js",
+            "/fbevents.js",
+            "/adserver/",
+            "/tracking/",
+            "/telemetry/",
+            "beacon.min.js",
+        ];
+
+        for pattern in patterns {
+            self.blocked_patterns.push(pattern.to_string());
+        }
+    }
+
+    pub fn should_block(&self, url_str: &str) -> bool {
+        let blocked = self.could_block(url_str);
+        if blocked {
+            self.blocked_count.fetch_add(1, Ordering::Relaxed);
+        }
+        blocked
+    }
+
+    pub fn could_block(&self, url_str: &str) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        if let Ok(url) = Url::parse(url_str) {
+            if let Some(host) = url.host_str() {
+                let mut domain = host;
+                loop {
+                    if self.blocked_domains.contains(domain) {
+                        return true;
+                    }
+                    let Some((_, remaining)) = domain.split_once('.') else {
+                        break;
+                    };
+                    domain = remaining;
+                }
+            }
+
+            return self
+                .blocked_patterns
+                .iter()
+                .any(|pattern| url.path().contains(pattern));
+        }
+
+        false
+    }
+
+    pub fn add_blocked_domain(&mut self, domain: &str) {
+        self.blocked_domains.insert(domain.to_lowercase());
+    }
+
+    pub fn site_origin(url: &str) -> Option<String> {
+        let parsed = Url::parse(url).ok()?;
+        matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
+    }
+
+    pub fn set_site_enabled(&self, url: &str, enabled: bool) -> bool {
+        let Some(origin) = Self::site_origin(url) else {
+            return false;
+        };
+        let mut exceptions = self.exceptions.write();
+        if enabled {
+            exceptions.remove(&origin);
+        } else {
+            exceptions.insert(origin);
+        }
+        true
+    }
+
+    pub fn site_enabled(&self, url: &str) -> bool {
+        Self::site_origin(url).is_some_and(|origin| !self.exceptions.read().contains(&origin))
+    }
+
+    pub fn set_site_enabled_persisted(
+        &self,
+        db: &NexoraDatabase,
+        url: &str,
+        enabled: bool,
+    ) -> rusqlite::Result<bool> {
+        let Some(origin) = Self::site_origin(url) else {
+            return Ok(false);
+        };
+        let mut exceptions = self.exceptions.write();
+        let mut updated = exceptions.clone();
+        if enabled {
+            updated.remove(&origin);
+        } else {
+            updated.insert(origin);
+        }
+        let mut origins: Vec<_> = updated.iter().collect();
+        origins.sort();
+        let value = serde_json::to_string(&origins)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        db.set_setting("shield_exceptions", &value)?;
+        *exceptions = updated;
+        Ok(true)
+    }
+
+    pub fn exceptions(&self) -> Vec<String> {
+        let mut origins: Vec<_> = self.exceptions.read().iter().cloned().collect();
+        origins.sort();
+        origins
+    }
+
+    pub fn should_block_for_site(&self, url: &str, site: &str) -> bool {
+        if !self.site_enabled(site) {
+            return false;
+        }
+        let same_host = Url::parse(url)
+            .ok()
+            .and_then(|request| request.host_str().map(str::to_owned))
+            .zip(
+                Url::parse(site)
+                    .ok()
+                    .and_then(|page| page.host_str().map(str::to_owned)),
+            )
+            .is_some_and(|(request, page)| request == page);
+        !same_host && self.should_block(url)
+    }
+
+    pub fn get_statistics(&self) -> usize {
+        self.blocked_count.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shield_blocking_ads_and_trackers() {
+        let shield = NexoraShield::new();
+
+        assert!(shield.should_block("https://www.google-analytics.com/analytics.js"));
+        assert!(shield.should_block("https://sub.doubleclick.net/ad/display"));
+        assert!(shield.should_block("https://connect.facebook.net/en_US/fbevents.js"));
+        assert!(shield.should_block("https://example.com/assets/ads.js"));
+
+        assert!(!shield.should_block("https://github.com/Dardcor/Nexora"));
+        assert!(!shield.should_block("https://rust-lang.org/learn"));
+        assert!(!shield.should_block("https://duckduckgo.com/?q=rust"));
+    }
+
+    #[test]
+    fn exceptions_apply_only_to_the_exact_site_origin() {
+        let shield = NexoraShield::new();
+        assert!(shield.set_site_enabled("https://example.org/a", false));
+        assert!(!shield.should_block_for_site("https://doubleclick.net/a", "https://example.org/b"));
+        assert!(
+            shield.should_block_for_site("https://doubleclick.net/a", "https://example.org:8000/")
+        );
+        assert!(shield.should_block_for_site("https://doubleclick.net/a", "http://example.org/"));
+        assert!(!shield.set_site_enabled("nexora://home", false));
+        assert_eq!(shield.exceptions(), vec!["https://example.org"]);
+        assert!(shield.set_site_enabled("https://example.org/", true));
+        assert!(shield.exceptions().is_empty());
+    }
+
+    #[test]
+    fn first_party_resources_are_not_blocked_by_tracker_patterns() {
+        let shield = NexoraShield::new();
+        assert!(!shield.should_block_for_site(
+            "https://example.org/assets/analytics.js",
+            "https://example.org/login"
+        ));
+        assert!(shield.should_block_for_site(
+            "https://tracker.example.net/analytics.js",
+            "https://example.org/login"
+        ));
+        assert!(shield.should_block_for_site(
+            "https://notexample.org/analytics.js",
+            "https://example.org/login"
+        ));
+    }
+
+    #[test]
+    fn checking_candidates_does_not_count_a_block() {
+        let shield = NexoraShield::new();
+        assert!(shield.could_block("https://sub.doubleclick.net/ad"));
+        assert_eq!(shield.get_statistics(), 0);
+        assert!(
+            shield.should_block_for_site("https://sub.doubleclick.net/ad", "https://example.org/")
+        );
+        assert_eq!(shield.get_statistics(), 1);
+    }
+
+    #[test]
+    fn exceptions_persist_in_the_current_profile() {
+        let db = NexoraDatabase::init_in_memory().unwrap();
+        let shield = NexoraShield::new();
+        assert!(shield
+            .set_site_enabled_persisted(&db, "https://example.org/path", false)
+            .unwrap());
+        assert_eq!(
+            db.get_setting("shield_exceptions", ""),
+            r#"["https://example.org"]"#
+        );
+        assert!(!shield
+            .set_site_enabled_persisted(&db, "nexora://home", false)
+            .unwrap());
+        assert!(shield
+            .set_site_enabled_persisted(&db, "https://example.org", true)
+            .unwrap());
+        assert_eq!(db.get_setting("shield_exceptions", ""), "[]");
+        assert!(shield.exceptions().is_empty());
+    }
+}
