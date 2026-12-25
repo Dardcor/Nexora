@@ -69,6 +69,21 @@ impl NativeGraphics {
         };
         let painter = Painter::new(Arc::new(gl), "", None, false)?;
         let ui = egui::Context::default();
+        #[cfg(target_os = "windows")]
+        if let Some(bytes) = std::env::var_os("WINDIR").and_then(|root| {
+            std::fs::read(std::path::PathBuf::from(root).join("Fonts/segoeui.ttf")).ok()
+        }) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("Segoe UI".into(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "Segoe UI".into());
+            ui.set_fonts(fonts);
+        }
         let scale = window.scale_factor() as f32;
         ui.set_pixels_per_point(scale);
         Ok(Self {

@@ -169,6 +169,23 @@ mod tests {
     }
 
     #[test]
+    fn creates_tab_after_requested_tab_and_pinned_boundary() {
+        let mut tabs = TabManager::new("profile");
+        let first = tabs.active_id().to_owned();
+        let second = tabs.create("https://example.org/", "Example", None);
+        let third = tabs.create("https://example.net/", "Other", Some(&first));
+        assert_eq!(
+            tabs.records().iter().map(|t| &t.id).collect::<Vec<_>>(),
+            vec![&first, &third, &second]
+        );
+        assert!(tabs.set_pinned(&second, true));
+        assert!(tabs.set_pinned(&first, true));
+        let fourth = tabs.create("nexora://home", "Home", Some(&second));
+        assert_eq!(tabs.records()[2].id, fourth);
+        assert_eq!(tabs.active_id(), fourth);
+    }
+
+    #[test]
     fn closing_active_selects_its_left_neighbor() {
         let mut tabs = TabManager::new("profile");
         let first = tabs.active_id().to_owned();

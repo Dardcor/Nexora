@@ -9,6 +9,9 @@ use std::{
 };
 use tao::event_loop::EventLoopProxy;
 
+#[cfg(target_os = "windows")]
+use std::{path::Path, time::Instant};
+
 use crate::commands::BrowserAction;
 
 pub fn tab_title(url: &str) -> &str {
@@ -86,6 +89,29 @@ pub fn browsing_context(db: &NexoraDatabase, profile: &str, private: bool) -> wr
         })
     };
     wry::WebContext::new(path)
+}
+
+#[cfg(target_os = "windows")]
+pub fn private_webview_data_dir() -> Result<PathBuf, Box<dyn Error>> {
+    let path = std::env::temp_dir()
+        .join("Nexora")
+        .join("WebView2")
+        .join(format!("private-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
+#[cfg(target_os = "windows")]
+pub fn cleanup_private_webview_data_dir(path: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => return false,
+        }
+    }
 }
 
 pub fn valid_setting(key: &str, value: &str, private: bool) -> bool {

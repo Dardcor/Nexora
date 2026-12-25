@@ -243,6 +243,10 @@ pub fn state(view: &WebView) -> Option<(String, bool, bool)> {
     navigation_state(&core).ok()
 }
 
+pub fn stop(view: &WebView) -> windows::core::Result<()> {
+    unsafe { view.controller().CoreWebView2()?.Stop() }
+}
+
 pub fn watch_navigation(
     view: &WebView,
     tab_id: &str,
@@ -252,7 +256,50 @@ pub fn watch_navigation(
     let history_id = tab_id.to_owned();
     let history_proxy = proxy.clone();
     let source_id = tab_id.to_owned();
+    let start_id = tab_id.to_owned();
+    let end_id = start_id.clone();
+    let start_proxy = proxy.clone();
+    let end_proxy = proxy.clone();
     unsafe {
+        core.add_NavigationStarting(
+            &webview2_com::NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut navigation = 0;
+                    args.NavigationId(&mut navigation)?;
+                    let _ = start_proxy.send_event(BrowserAction::LoadStarted {
+                        tab_id: start_id.clone(),
+                        navigation,
+                    });
+                }
+                Ok(())
+            })),
+            &mut Default::default(),
+        )?;
+        core.add_NavigationCompleted(
+            &webview2_com::NavigationCompletedEventHandler::create(Box::new(
+                move |sender, args| {
+                    if let Some(args) = args {
+                        let mut navigation = 0;
+                        args.NavigationId(&mut navigation)?;
+                        let mut success = BOOL::default();
+                        let url = if args.IsSuccess(&mut success).is_ok() && success.as_bool() {
+                            sender
+                                .and_then(|core| navigation_state(&core).ok())
+                                .map(|state| state.0)
+                        } else {
+                            None
+                        };
+                        let _ = end_proxy.send_event(BrowserAction::LoadEnded {
+                            tab_id: end_id.clone(),
+                            navigation,
+                            url,
+                        });
+                    }
+                    Ok(())
+                },
+            )),
+            &mut Default::default(),
+        )?;
         core.add_HistoryChanged(
             &HistoryChangedEventHandler::create(Box::new(move |sender, _| {
                 if let Some(core) = sender {

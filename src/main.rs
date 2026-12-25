@@ -40,6 +40,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .ok_or("Missing profile ID")
         })
         .transpose()?;
+    #[cfg(target_os = "windows")]
+    let private_webview_data = if private {
+        let path = desktop::private_webview_data_dir()?;
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &path);
+        Some(path)
+    } else {
+        None
+    };
     let size = if smoke {
         std::env::var("NEXORA_SMOKE_SIZE")
             .ok()
@@ -68,7 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "Nexora"
         })
         .with_window_icon(icon)
-        .with_decorations(true)
+        .with_decorations(!cfg!(target_os = "windows"))
         .with_resizable(true)
         .with_visible(!smoke)
         .with_inner_size(tao::dpi::LogicalSize::new(
@@ -99,13 +107,40 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     if smoke {
         if let Some(path) = std::env::var_os("NEXORA_SMOKE_IMAGE") {
+            if !expects_webview && std::env::var_os("NEXORA_DATA_DIR").is_none() {
+                let tabs = std::env::var("NEXORA_SMOKE_TABS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .min(100);
+                for _ in 1..tabs {
+                    browser.shortcut("new_tab");
+                }
+                if tabs > 1 {
+                    browser.shortcut("history");
+                }
+            }
             browser.draw()?;
+            if let Ok(panel) = std::env::var("NEXORA_SMOKE_PANEL") {
+                if matches!(panel.as_str(), "more_menu" | "profile") {
+                    browser.shortcut(&panel);
+                    browser.draw()?;
+                    browser.draw()?;
+                }
+            }
             browser.capture_next_frame(path.into());
         }
         let result = browser
             .draw()
             .and_then(|()| browser.verify_smoke(expects_webview));
+        browser.close_webviews();
         drop(browser);
+        #[cfg(target_os = "windows")]
+        if let Some(dir) = private_webview_data.as_deref() {
+            if !desktop::cleanup_private_webview_data_dir(dir) {
+                return Err("Could not clear temporary private browsing data".into());
+            }
+        }
         if let Some(dir) = temporary_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -120,6 +155,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 #[cfg(not(target_os = "windows"))]
                 let redraw = true;
                 if browser.handle(action) {
+                    browser.close_webviews();
+                    #[cfg(target_os = "windows")]
+                    if let Some(dir) = private_webview_data.as_deref() {
+                        desktop::cleanup_private_webview_data_dir(dir);
+                    }
                     *flow = ControlFlow::Exit;
                 }
                 if redraw {
@@ -130,7 +170,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 match &event {
                     WindowEvent::CloseRequested => {
                         browser.save();
+                        browser.close_webviews();
+                        #[cfg(target_os = "windows")]
+                        if let Some(dir) = private_webview_data.as_deref() {
+                            desktop::cleanup_private_webview_data_dir(dir);
+                        }
                         *flow = ControlFlow::Exit;
+                        return;
                     }
                     WindowEvent::Resized(size) => browser.resize(*size),
                     WindowEvent::ScaleFactorChanged { new_inner_size, .. } => {
@@ -149,6 +195,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             Event::RedrawRequested(_) => {
                 if let Err(error) = browser.draw() {
                     eprintln!("Rendering failed: {error}");
+                    browser.close_webviews();
+                    #[cfg(target_os = "windows")]
+                    if let Some(dir) = private_webview_data.as_deref() {
+                        desktop::cleanup_private_webview_data_dir(dir);
+                    }
                     *flow = ControlFlow::Exit;
                 } else {
                     *flow = ControlFlow::WaitUntil(browser.next_wakeup());

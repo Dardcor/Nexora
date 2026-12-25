@@ -45,6 +45,8 @@ Pembangunan Android dijelaskan di [android/README.md](android/README.md). Pemban
 
 Riwayat, bookmark, pengaturan, sesi, dan catatan unduhan disimpan di SQLite per profil. Cookie dan penyimpanan situs dikelola oleh engine web. Mode privat memakai database memori dan penyimpanan engine sementara sesuai dukungan platform. Berkas yang diunduh tetap berada di disk.
 
+Pada Windows, data Nexora disimpan di `%LOCALAPPDATA%\Dardcor\Nexora\data`. Data WebView2 persisten dipisahkan per profil di bawah direktori tersebut. Mode privat memakai direktori sementara Windows, terpisah dari lokasi EXE portable maupun installer. Berkas unduhan tetap masuk ke folder unduhan pengguna atau folder yang dipilih di Settings.
+
 Di Windows, password lokal dienkripsi menggunakan kunci yang dilindungi DPAPI. Dukungan penyimpanan rahasia pada platform lain masih perlu diimplementasikan. Situs yang dibuka dapat mengirim permintaan jaringan melalui engine web.
 
 Profil Nexora memisahkan penyimpanan situs. Akun Google di dalam situs mengikuti cookie dan kebijakan Google. Google dapat menolak OAuth dari WebView tertanam atau menampilkan verifikasi tambahan. Nexora tidak menyinkronkan akun Chrome. [Kebijakan OAuth Google](https://developers.google.com/identity/protocols/oauth2/policies) menjelaskan batasan tersebut.
@@ -61,7 +63,7 @@ Paket Windows dan Linux tersedia menurut arsitektur yang dibangun CI. IPA iOS ta
 
 ## Status
 
-Lihat [status fitur](docs/PARITY.md) dan [audit](docs/AUDIT.md) untuk kemampuan per platform, risiko, serta bagian yang belum diuji. Dukungan situs bergantung pada WebView sistem dan versi OS.
+Fitur dan format paket bergantung pada platform, versi engine web bawaan sistem, dan hasil workflow rilis. Keterbatasan platform dicantumkan di bagian yang sesuai pada README ini.
 
 ## Lisensi
 

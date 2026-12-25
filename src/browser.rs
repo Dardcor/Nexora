@@ -46,6 +46,8 @@ pub struct Browser {
     views: HashMap<String, WebView>,
     histories: HashMap<String, PageHistory>,
     audio: HashMap<String, (bool, bool)>,
+    #[cfg(target_os = "windows")]
+    loading: HashMap<String, u64>,
     downloads: HashMap<String, usize>,
     contexts: WebContext,
     clearing_view: Option<WebView>,
@@ -151,6 +153,8 @@ impl Browser {
             views: HashMap::new(),
             histories,
             audio: HashMap::new(),
+            #[cfg(target_os = "windows")]
+            loading: HashMap::new(),
             downloads: HashMap::new(),
             contexts,
             clearing_view: None,
@@ -239,6 +243,16 @@ impl Browser {
             {
                 eprintln!("Could not save tab session: {error}");
             }
+        }
+    }
+
+    pub fn close_webviews(&mut self) {
+        self.views.clear();
+        self.clearing_view = None;
+        self.shown = None;
+        #[cfg(target_os = "windows")]
+        {
+            self.extension_view = None;
         }
     }
 
@@ -331,6 +345,8 @@ impl Browser {
         let reader = self.readers.get(&active);
         #[cfg(not(target_os = "windows"))]
         let reader = None;
+        #[cfg(target_os = "windows")]
+        let loading = self.loading.contains_key(&self.active());
         let (copied, repaint) = {
             let ui = &mut self.ui;
             let view = BrowserView {
@@ -343,6 +359,8 @@ impl Browser {
                 can_forward: forward,
                 system_dark: self.window.theme() == tao::window::Theme::Dark,
                 audio: &self.audio,
+                #[cfg(target_os = "windows")]
+                loading,
                 reader,
                 online_terms: &self.online_terms,
                 online_query: &self.last_query,
@@ -504,6 +522,7 @@ impl Browser {
                 #[cfg(target_os = "windows")]
                 {
                     self.idle.remove(&tab.id);
+                    self.loading.remove(&tab.id);
                     self.suspended.remove(&tab.id);
                     self.suspending.remove(&tab.id);
                 }
@@ -598,12 +617,19 @@ impl Browser {
     }
 
     fn new_tab(&mut self, raw: &str) {
+        self.new_tab_after(raw, None);
+    }
+
+    fn new_tab_after(&mut self, raw: &str, after: Option<&str>) {
+        if after.is_some_and(|id| !self.tabs.records().iter().any(|tab| tab.id == id)) {
+            return;
+        }
         let Some(url) = self.resolve(raw) else {
             self.ui.notify("This address could not be opened.");
             return;
         };
         let title = desktop::tab_title(&url);
-        let id = self.tabs.create(&url, title, None);
+        let id = self.tabs.create(&url, title, after);
         self.histories.entry(id).or_default().finish(&url);
         self.ui.close_panel();
         if url == "nexora://home" {
@@ -629,6 +655,9 @@ impl Browser {
     }
 
     fn close(&mut self, id: &str) -> bool {
+        if !self.tabs.records().iter().any(|tab| tab.id == id) {
+            return false;
+        }
         if self.tabs.records().len() == 1 {
             self.save();
             return true;
@@ -646,6 +675,8 @@ impl Browser {
         if self.tabs.close(id) {
             self.views.remove(id);
             self.histories.remove(id);
+            #[cfg(target_os = "windows")]
+            self.loading.remove(id);
             self.audio.remove(id);
             self.downloads.remove(id);
             #[cfg(target_os = "windows")]
@@ -690,7 +721,23 @@ impl Browser {
     }
 
     fn reload(&mut self, hard: bool) {
-        if let Some(view) = self.views.get(&self.active()) {
+        let id = self.tabs.active_id();
+        let Some(target) = self.url(id) else { return };
+        if !is_web_url(target) {
+            self.ui.refresh_page();
+            self.window.request_redraw();
+            return;
+        }
+        if let Some(view) = self.views.get(id) {
+            #[cfg(target_os = "windows")]
+            if crate::native_windows::state(view)
+                .is_some_and(|(source, _, _)| source.is_empty() || source == "about:blank")
+            {
+                if view.load_url(target).is_err() {
+                    self.ui.notify("Could not reload this address.");
+                }
+                return;
+            }
             #[cfg(target_os = "windows")]
             if hard {
                 crate::native_windows::hard_reload(view);
@@ -725,7 +772,7 @@ impl Browser {
         }
     }
 
-    fn shortcut(&mut self, action: &str) {
+    pub(crate) fn shortcut(&mut self, action: &str) {
         let active = self.active();
         let command = match action {
             "new_tab" => Some(Action::NewTab("nexora://home".into())),
@@ -868,6 +915,7 @@ impl Browser {
             Action::Navigate(url) => self.navigate(&self.active(), &url),
             Action::NavigateTab { id, url } => self.navigate(&id, &url),
             Action::NewTab(url) => self.new_tab(&url),
+            Action::NewTabAfter { id, url } => self.new_tab_after(&url, Some(&id)),
             Action::CloseTab(id) => return self.close(&id),
             Action::SwitchTab(id) => self.switch(&id),
             Action::MoveTab { id, index } => {
@@ -876,6 +924,10 @@ impl Browser {
             }
             Action::PinTab { id, pinned } => {
                 self.tabs.set_pinned(&id, pinned);
+                #[cfg(target_os = "windows")]
+                if pinned {
+                    self.resume_protected_tab(&id);
+                }
                 self.save();
             }
             #[cfg(target_os = "windows")]
@@ -888,6 +940,34 @@ impl Browser {
             Action::GoForward => self.step(true),
             Action::Reload => self.reload(false),
             Action::HardReload => self.reload(true),
+            #[cfg(target_os = "windows")]
+            Action::StopLoading => {
+                let id = self.active();
+                if let Some(view) = self.views.get(&id) {
+                    if crate::native_windows::stop(view).is_ok() {
+                        self.loading.remove(&id);
+                    }
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Action::LoadStarted { tab_id, navigation } => {
+                if self.views.contains_key(&tab_id) && self.url(&tab_id).is_some_and(is_web_url) {
+                    self.loading.insert(tab_id, navigation);
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Action::LoadEnded {
+                tab_id,
+                navigation,
+                url,
+            } => {
+                if self.loading.get(&tab_id) == Some(&navigation) {
+                    self.loading.remove(&tab_id);
+                    if let Some(url) = url {
+                        return self.handle(Action::TabLoadFinished { tab_id, url });
+                    }
+                }
+            }
             Action::ReopenClosedTab => {
                 if let Some(url) = self.closed.pop() {
                     self.new_tab(&url);
@@ -906,6 +986,14 @@ impl Browser {
             Action::CloseWindow => {
                 self.save();
                 return true;
+            }
+            #[cfg(target_os = "windows")]
+            Action::MinimizeWindow => self.window.set_minimized(true),
+            #[cfg(target_os = "windows")]
+            Action::MaximizeWindow => self.window.set_maximized(!self.window.is_maximized()),
+            #[cfg(target_os = "windows")]
+            Action::DragWindow => {
+                let _ = self.window.drag_window();
             }
             Action::ToggleFullscreen => {
                 self.fullscreen = !self.fullscreen;
@@ -974,6 +1062,13 @@ impl Browser {
                 {
                     if key == "shield_enabled" {
                         self.app.security.shield.set_enabled(value == "true");
+                    }
+                    #[cfg(target_os = "windows")]
+                    if key == "memory_saver" && value == "false" {
+                        let ids: Vec<_> = self.suspended.iter().cloned().collect();
+                        for id in ids {
+                            self.resume_protected_tab(&id);
+                        }
                     }
                     if key == "theme" {
                         self.window.set_theme(theme_preference(&value));
@@ -1235,7 +1330,10 @@ impl Browser {
                 audible,
                 muted,
             } => {
-                self.audio.insert(tab_id, (audible, muted));
+                self.audio.insert(tab_id.clone(), (audible, muted));
+                if audible {
+                    self.resume_protected_tab(&tab_id);
+                }
             }
             #[cfg(target_os = "windows")]
             Action::TabFaviconChanged { tab_id, url, data } => {
@@ -1321,7 +1419,9 @@ impl Browser {
             }
             Action::DownloadActivity { tab_id, active } => {
                 if active {
-                    *self.downloads.entry(tab_id).or_default() += 1;
+                    *self.downloads.entry(tab_id.clone()).or_default() += 1;
+                    #[cfg(target_os = "windows")]
+                    self.resume_protected_tab(&tab_id);
                 } else if let Some(count) = self.downloads.get_mut(&tab_id) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
@@ -1337,7 +1437,18 @@ impl Browser {
             Action::TabSuspended { tab_id, suspended } => {
                 self.suspending.remove(&tab_id);
                 if suspended {
-                    if tab_id == self.active() {
+                    let Some(tab) = self.tabs.records().iter().find(|tab| tab.id == tab_id) else {
+                        return false;
+                    };
+                    let resume = nexora::engine::tab_freezer::must_resume(
+                        self.app.db.get_setting("memory_saver", "true") == "true",
+                        tab.is_active,
+                        tab.pinned,
+                        self.audio.get(&tab_id).is_some_and(|audio| audio.0),
+                        self.downloads.contains_key(&tab_id),
+                    );
+                    if resume {
+                        self.idle.remove(&tab_id);
                         if let Some(view) = self.views.get(&tab_id) {
                             crate::native_windows::resume(view);
                         }
@@ -1354,6 +1465,15 @@ impl Browser {
 
 #[cfg(target_os = "windows")]
 impl Browser {
+    fn resume_protected_tab(&mut self, id: &str) {
+        self.idle.remove(id);
+        if self.suspended.remove(id) {
+            if let Some(view) = self.views.get(id) {
+                crate::native_windows::resume(view);
+            }
+        }
+    }
+
     fn load_extensions(&mut self) {
         if self.private || self.extension_busy {
             return;

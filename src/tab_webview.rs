@@ -81,8 +81,8 @@ pub fn create(
     let nav_id = id.to_owned();
     let nav_proxy = proxy.clone();
     let nav_db = Arc::clone(&db);
-    let load_id = id.to_owned();
-    let load_proxy = proxy.clone();
+    #[cfg(not(target_os = "windows"))]
+    let (load_id, load_proxy) = (id.to_owned(), proxy.clone());
     let title_id = id.to_owned();
     let title_proxy = proxy.clone();
     let popup_proxy = proxy.clone();
@@ -129,15 +129,17 @@ pub fn create(
                 url,
             });
             true
-        })
-        .with_on_page_load_handler(move |event, url| {
-            if matches!(event, wry::PageLoadEvent::Finished) && is_web_url(&url) {
-                let _ = load_proxy.send_event(BrowserAction::TabLoadFinished {
-                    tab_id: load_id.clone(),
-                    url,
-                });
-            }
-        })
+        });
+    #[cfg(not(target_os = "windows"))]
+    let view = view.with_on_page_load_handler(move |event, url| {
+        if matches!(event, wry::PageLoadEvent::Finished) && is_web_url(&url) {
+            let _ = load_proxy.send_event(BrowserAction::TabLoadFinished {
+                tab_id: load_id.clone(),
+                url,
+            });
+        }
+    });
+    let view = view
         .with_document_title_changed_handler(move |title| {
             let _ = title_proxy.send_event(BrowserAction::TabTitleChanged {
                 tab_id: title_id.clone(),

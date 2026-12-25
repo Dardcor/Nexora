@@ -14,6 +14,10 @@ pub enum BrowserAction {
         url: String,
     },
     NewTab(String),
+    NewTabAfter {
+        id: String,
+        url: String,
+    },
     CloseTab(String),
     SwitchTab(String),
     MoveTab {
@@ -33,10 +37,29 @@ pub enum BrowserAction {
     GoForward,
     Reload,
     HardReload,
+    #[cfg(target_os = "windows")]
+    StopLoading,
+    #[cfg(target_os = "windows")]
+    LoadStarted {
+        tab_id: String,
+        navigation: u64,
+    },
+    #[cfg(target_os = "windows")]
+    LoadEnded {
+        tab_id: String,
+        navigation: u64,
+        url: Option<String>,
+    },
     ReopenClosedTab,
     NewWindow,
     NewPrivateWindow,
     CloseWindow,
+    #[cfg(target_os = "windows")]
+    MinimizeWindow,
+    #[cfg(target_os = "windows")]
+    MaximizeWindow,
+    #[cfg(target_os = "windows")]
+    DragWindow,
     ToggleFullscreen,
     Print,
     DevTools,

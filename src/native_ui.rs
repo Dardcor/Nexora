@@ -15,11 +15,17 @@ enum Icon {
     Back,
     Forward,
     Reload,
+    #[cfg(target_os = "windows")]
+    Stop,
     Home,
+    Profile(bool),
+    #[cfg(target_os = "windows")]
+    Site,
     Star,
     Menu,
     Plus,
-    Close,
+    #[cfg(target_os = "windows")]
+    TabSearch,
     #[cfg(target_os = "windows")]
     Extensions,
 }
@@ -131,6 +137,8 @@ pub struct BrowserView<'a> {
     pub private: bool,
     pub can_back: bool,
     pub can_forward: bool,
+    #[cfg(target_os = "windows")]
+    pub loading: bool,
     pub system_dark: bool,
     pub audio: &'a std::collections::HashMap<String, (bool, bool)>,
     pub reader: Option<&'a nexora::engine::nano_reader::ReaderArticle>,
@@ -191,6 +199,13 @@ impl NativeUi {
 
     pub fn clear_data(&mut self) {
         self.panel = Some(Panel::ClearData);
+    }
+
+    pub fn refresh_page(&mut self) {
+        self.close_panel();
+        self.address = address_text(&self.address_url);
+        self.limit = 50;
+        self.notice.clear();
     }
 
     pub fn close_panel(&mut self) {
@@ -265,28 +280,36 @@ impl NativeUi {
         visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
         visuals.widgets.active.bg_fill = accent;
         visuals.panel_fill = if dark {
-            Color32::from_rgb(36, 38, 43)
+            Color32::from_rgb(29, 30, 34)
         } else {
             Color32::from_rgb(229, 235, 246)
         };
         visuals.window_fill = if dark {
-            Color32::from_rgb(44, 46, 52)
+            Color32::from_rgb(54, 56, 64)
         } else {
             Color32::from_rgb(248, 250, 255)
         };
         visuals.extreme_bg_color = if dark {
-            Color32::from_rgb(26, 28, 33)
+            Color32::from_rgb(34, 35, 40)
         } else {
             Color32::from_rgb(255, 255, 255)
         };
         visuals.hyperlink_color = accent;
         visuals.window_rounding = 10.0.into();
+        let toolbar = visuals.window_fill;
+        let field = visuals.extreme_bg_color;
+        let strip = visuals.panel_fill;
+        if dark {
+            visuals.override_text_color = Some(Color32::from_rgb(222, 225, 233));
+            visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(195, 198, 208);
+        }
         ctx.set_visuals(visuals);
 
         let active = view.tabs.records().iter().find(|t| t.is_active).unwrap();
         self.favicons
             .retain(|id, _| view.tabs.records().iter().any(|tab| tab.id == *id));
-        let address_changed = self.address_owner != active.id || self.address_url != active.url;
+        let active_changed = self.address_owner != active.id;
+        let address_changed = active_changed || self.address_url != active.url;
         if address_changed {
             self.address_owner.clone_from(&active.id);
             self.address_url.clone_from(&active.url);
@@ -297,79 +320,318 @@ impl NativeUi {
         }
         let width = ctx.screen_rect().width();
         let mut bottom = 0.0;
+        if self.home_logo.is_none()
+            && view
+                .tabs
+                .records()
+                .iter()
+                .any(|tab| internal_page(&tab.url))
+        {
+            self.home_logo = crate::favicon::decode_png(include_bytes!("../assets/icon-256.png"))
+                .map(|image| ctx.load_texture("nexora-logo", image, egui::TextureOptions::LINEAR));
+        }
         let tabs_panel = egui::TopBottomPanel::top("tabs")
-            .exact_height(36.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(strip)
+                    .inner_margin(egui::Margin::symmetric(6.0, 0.0)),
+            )
+            .exact_height(38.0)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 ui.horizontal_centered(|ui| {
-                    let count = view.tabs.records().len().max(1);
-                    let tab_width = ((width - 52.0) / count as f32).clamp(82.0, 230.0);
-                    egui::ScrollArea::horizontal()
-                        .id_salt("tabs_scroll")
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                for (index, tab) in view.tabs.records().iter().enumerate() {
-                                    let title = if tab.title.is_empty() {
-                                        &tab.url
-                                    } else {
-                                        &tab.title
-                                    };
-                                    let audio =
-                                        view.audio.get(&tab.id).copied().unwrap_or_default();
-                                    let label = if audio.0 {
-                                        format!("♪ {title}")
-                                    } else if tab.pinned {
-                                        format!("• {title}")
-                                    } else {
-                                        title.to_owned()
-                                    };
-                                    let fill = if tab.is_active {
-                                        ui.visuals().widgets.active.bg_fill
-                                    } else {
-                                        ui.visuals().widgets.inactive.bg_fill
-                                    };
-                                    let text = RichText::new(label).size(13.0);
-                                    let button = if let Some(texture) =
-                                        self.tab_icon(ctx, &tab.id, &tab.favicon)
-                                    {
-                                        egui::Button::image_and_text(
-                                            egui::Image::from_texture((texture, vec2(16.0, 16.0))),
-                                            text,
-                                        )
-                                    } else {
-                                        egui::Button::new(text)
-                                    };
-                                    let response = ui.add_sized(
-                                        vec2((tab_width - 25.0).max(45.0), 29.0),
-                                        button.fill(fill).sense(Sense::click_and_drag()).truncate(),
+                    #[cfg(target_os = "windows")]
+                    if ui
+                        .add(icon_button(Icon::TabSearch))
+                        .on_hover_text("Search tabs")
+                        .clicked()
+                    {
+                        self.show_tabs();
+                    }
+                    let controls_width = if cfg!(target_os = "windows") {
+                        180.0
+                    } else {
+                        0.0
+                    };
+                    let strip_bottom = ui.max_rect().bottom();
+                    let pinned = view.tabs.records().iter().filter(|tab| tab.pinned).count();
+                    let count = view.tabs.records().len().saturating_sub(pinned).max(1);
+                    let space = (ui.available_width() - controls_width - 36.0).max(0.0);
+                    let available = space - pinned as f32 * 46.0;
+                    let active_width = (available / count as f32)
+                        .max((available - count.saturating_sub(1) as f32 * 28.0).min(108.0))
+                        .clamp(60.0, 240.0);
+                    let tab_width = if active.pinned {
+                        available / count as f32
+                    } else {
+                        (available - active_width) / count.saturating_sub(1).max(1) as f32
+                    }
+                    .clamp(28.0, 240.0);
+                    let mut strip_scroll = egui::ScrollArea::horizontal()
+                        .max_width(space)
+                        .animated(false)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .auto_shrink([true, true])
+                        .id_salt("tabs_scroll");
+                    let previous_space = ctx.data_mut(|data| {
+                        let key = egui::Id::new("previous_tab_space");
+                        let old = data.get_temp::<f32>(key);
+                        data.insert_temp(key, space);
+                        old
+                    });
+                    if active_changed || previous_space != Some(space) {
+                        let before: f32 = view
+                            .tabs
+                            .records()
+                            .iter()
+                            .take_while(|tab| !tab.is_active)
+                            .map(|tab| if tab.pinned { 46.0 } else { tab_width })
+                            .sum();
+                        let right = before + if active.pinned { 46.0 } else { active_width };
+                        strip_scroll =
+                            strip_scroll.horizontal_scroll_offset((right - space).max(0.0));
+                    }
+                    strip_scroll.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (index, tab) in view.tabs.records().iter().enumerate() {
+                                let title = if tab.title.is_empty() {
+                                    &tab.url
+                                } else {
+                                    &tab.title
+                                };
+                                let (rect, response) = ui.allocate_exact_size(
+                                    vec2(
+                                        if tab.pinned {
+                                            46.0
+                                        } else if tab.is_active {
+                                            active_width
+                                        } else {
+                                            tab_width
+                                        },
+                                        36.0,
+                                    ),
+                                    Sense::click_and_drag(),
+                                );
+                                let rect = egui::Rect::from_min_max(
+                                    egui::pos2(rect.left(), strip_bottom - 34.0),
+                                    egui::pos2(rect.right(), strip_bottom),
+                                );
+                                if !tab.is_active
+                                    && (rect.left() < ui.clip_rect().left() - 0.5
+                                        || rect.right() > ui.clip_rect().right() + 0.5)
+                                {
+                                    continue;
+                                }
+                                let hovered = ui.rect_contains_pointer(rect);
+                                let show_close = !tab.pinned
+                                    && (tab.is_active || (hovered && rect.width() >= 60.0));
+                                let icon_only = tab.pinned || (!show_close && rect.width() < 65.0);
+                                let painter = ui.painter();
+                                if tab.is_active || hovered {
+                                    painter.rect_filled(
+                                        rect,
+                                        egui::Rounding {
+                                            nw: 10.0,
+                                            ne: 10.0,
+                                            sw: 0.0,
+                                            se: 0.0,
+                                        },
+                                        if tab.is_active {
+                                            ui.visuals().window_fill
+                                        } else {
+                                            ui.visuals().widgets.hovered.weak_bg_fill
+                                        },
                                     );
-                                    let response = response.on_hover_text(title);
-                                    if response.clicked() {
-                                        actions.push(Action::SwitchTab(tab.id.clone()));
-                                        self.close_panel();
+                                    if tab.is_active {
+                                        for (corner, side) in
+                                            [(rect.left_bottom(), -1.0), (rect.right_bottom(), 1.0)]
+                                        {
+                                            let mut mesh = egui::Mesh::default();
+                                            mesh.colored_vertex(corner, toolbar);
+                                            for n in 0..=10 {
+                                                let a =
+                                                    n as f32 * std::f32::consts::FRAC_PI_2 / 10.0;
+                                                mesh.colored_vertex(
+                                                    corner
+                                                        + vec2(
+                                                            side * (1.0 - a.cos()),
+                                                            a.sin() - 1.0,
+                                                        ) * 9.0,
+                                                    toolbar,
+                                                );
+                                                if n > 0 {
+                                                    mesh.add_triangle(0, n, n + 1);
+                                                }
+                                            }
+                                            painter.add(egui::Shape::mesh(mesh));
+                                        }
                                     }
-                                    if response.secondary_clicked() {
-                                        self.toggle(Panel::Tab(tab.id.clone()));
+                                } else if index > 0 && !view.tabs.records()[index - 1].is_active {
+                                    painter.line_segment(
+                                        [
+                                            rect.left_top() + vec2(0.0, 9.0),
+                                            rect.left_bottom() - vec2(0.0, 9.0),
+                                        ],
+                                        Stroke::new(
+                                            1.0_f32,
+                                            ui.visuals()
+                                                .widgets
+                                                .noninteractive
+                                                .fg_stroke
+                                                .color
+                                                .gamma_multiply(0.35),
+                                        ),
+                                    );
+                                }
+                                let icon_rect = egui::Rect::from_center_size(
+                                    egui::pos2(
+                                        if icon_only {
+                                            rect.center().x
+                                        } else {
+                                            rect.left() + 16.0
+                                        },
+                                        rect.center().y - 3.0,
+                                    ),
+                                    vec2(16.0, 16.0),
+                                );
+                                let texture =
+                                    self.tab_icon(ctx, &tab.id, &tab.favicon).or_else(|| {
+                                        internal_page(&tab.url)
+                                            .then(|| {
+                                                self.home_logo.as_ref().map(egui::TextureHandle::id)
+                                            })
+                                            .flatten()
+                                    });
+                                if let Some(texture) = texture {
+                                    painter.image(
+                                        texture,
+                                        icon_rect,
+                                        egui::Rect::from_min_max(
+                                            egui::Pos2::ZERO,
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    let stroke = Stroke::new(
+                                        1.0_f32,
+                                        ui.visuals().text_color().gamma_multiply(0.7),
+                                    );
+                                    painter.circle_stroke(icon_rect.center(), 6.5, stroke);
+                                    painter.line_segment(
+                                        [
+                                            icon_rect.center() - vec2(6.0, 0.0),
+                                            icon_rect.center() + vec2(6.0, 0.0),
+                                        ],
+                                        stroke,
+                                    );
+                                    painter.line_segment(
+                                        [
+                                            icon_rect.center() - vec2(0.0, 6.0),
+                                            icon_rect.center() + vec2(0.0, 6.0),
+                                        ],
+                                        stroke,
+                                    );
+                                }
+                                if !icon_only {
+                                    let label =
+                                        if view.audio.get(&tab.id).is_some_and(|audio| audio.0) {
+                                            format!("♪ {title}")
+                                        } else {
+                                            title.to_owned()
+                                        };
+                                    let text_rect = egui::Rect::from_min_max(
+                                        egui::pos2(rect.left() + 30.0, rect.top()),
+                                        egui::pos2(
+                                            rect.right() - if show_close { 30.0 } else { 8.0 },
+                                            rect.bottom(),
+                                        ),
+                                    );
+                                    if text_rect.width() >= 22.0 {
+                                        let color = ui.visuals().text_color();
+                                        let mut job = egui::text::LayoutJob::simple_singleline(
+                                            label,
+                                            egui::FontId::proportional(13.0),
+                                            color,
+                                        );
+                                        job.wrap.max_rows = 1;
+                                        job.wrap.max_width = text_rect.width();
+                                        job.wrap.break_anywhere = true;
+                                        let galley = painter.layout_job(job);
+                                        painter
+                                            .with_clip_rect(
+                                                text_rect.intersect(painter.clip_rect()),
+                                            )
+                                            .galley(
+                                                text_rect.left_center()
+                                                    - vec2(0.0, galley.size().y / 2.0 + 3.0),
+                                                galley,
+                                                color,
+                                            );
                                     }
-                                    if response.middle_clicked() {
-                                        actions.push(Action::CloseTab(tab.id.clone()));
-                                    }
-                                    if response.drag_started() {
-                                        self.dragged = Some(tab.id.clone());
-                                    }
-                                    if response.hovered() && self.dragged.is_some() {
-                                        self.drop_target = Some(index);
-                                    }
-                                    if ui
-                                        .add_sized(vec2(22.0, 27.0), icon_button(Icon::Close))
-                                        .on_hover_text("Close tab")
-                                        .clicked()
+                                }
+                                if show_close {
+                                    let close_rect = egui::Rect::from_center_size(
+                                        egui::pos2(rect.right() - 17.0, rect.center().y - 3.0),
+                                        vec2(24.0, 24.0),
+                                    );
+                                    let close = ui.interact(
+                                        close_rect,
+                                        ui.make_persistent_id(("close-tab", &tab.id)),
+                                        Sense::click(),
+                                    );
+                                    close.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            true,
+                                            "Close tab",
+                                        )
+                                    });
                                     {
+                                        if close.hovered() {
+                                            painter.circle_filled(
+                                                close_rect.center(),
+                                                11.0,
+                                                ui.visuals().widgets.hovered.bg_fill,
+                                            );
+                                        }
+                                        let c = close_rect.center();
+                                        let stroke =
+                                            Stroke::new(1.4_f32, ui.visuals().text_color());
+                                        painter.line_segment(
+                                            [c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)],
+                                            stroke,
+                                        );
+                                        painter.line_segment(
+                                            [c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)],
+                                            stroke,
+                                        );
+                                    }
+                                    if close.on_hover_text("Close tab").clicked() {
                                         actions.push(Action::CloseTab(tab.id.clone()));
                                     }
                                 }
-                            });
+                                let response = response.on_hover_text(title);
+                                if response.clicked() {
+                                    actions.push(Action::SwitchTab(tab.id.clone()));
+                                    self.close_panel();
+                                }
+                                if response.secondary_clicked() {
+                                    self.toggle(Panel::Tab(tab.id.clone()));
+                                }
+                                if response.middle_clicked() {
+                                    actions.push(Action::CloseTab(tab.id.clone()));
+                                }
+                                if response.drag_started() {
+                                    self.dragged = Some(tab.id.clone());
+                                }
+                                if response.hovered() && self.dragged.is_some() {
+                                    self.drop_target = Some(index);
+                                }
+                            }
                         });
+                    });
                     if ui
                         .add(icon_button(Icon::Plus))
                         .on_hover_text("New tab · Ctrl+T")
@@ -377,6 +639,26 @@ impl NativeUi {
                     {
                         actions.push(Action::NewTab("nexora://home".into()));
                         self.close_panel();
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let drag_width = (ui.available_width() - 141.0).max(0.0);
+                        let drag =
+                            ui.allocate_response(vec2(drag_width, 36.0), Sense::click_and_drag());
+                        if drag.double_clicked() {
+                            actions.push(Action::MaximizeWindow);
+                        } else if drag.drag_started() {
+                            actions.push(Action::DragWindow);
+                        }
+                        for (kind, title, action) in [
+                            (0, "Minimize", Action::MinimizeWindow),
+                            (1, "Maximize or restore", Action::MaximizeWindow),
+                            (2, "Close window", Action::CloseWindow),
+                        ] {
+                            if window_control(ui, kind).on_hover_text(title).clicked() {
+                                actions.push(action);
+                            }
+                        }
                     }
                 });
             });
@@ -387,9 +669,16 @@ impl NativeUi {
             }
         }
         let address_panel = egui::TopBottomPanel::top("address")
-            .exact_height(42.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(toolbar)
+                    .inner_margin(egui::Margin::symmetric(6.0, 0.0)),
+            )
+            .exact_height(46.0)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.horizontal_centered(|ui| {
+                    ui.add_space(3.0);
                     if ui
                         .add_enabled(view.can_back, icon_button(Icon::Back))
                         .on_hover_text("Back")
@@ -404,12 +693,35 @@ impl NativeUi {
                     {
                         actions.push(Action::GoForward);
                     }
+
+                    #[cfg(target_os = "windows")]
+                    let reload = if view.loading {
+                        Icon::Stop
+                    } else {
+                        Icon::Reload
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let reload = Icon::Reload;
                     if ui
-                        .add(icon_button(Icon::Reload))
-                        .on_hover_text("Reload")
+                        .add(icon_button(reload))
+                        .on_hover_text(if matches!(reload, Icon::Reload) {
+                            "Reload · Ctrl+R"
+                        } else {
+                            "Stop loading"
+                        })
                         .clicked()
                     {
-                        actions.push(Action::Reload);
+                        actions.push(match reload {
+                            #[cfg(target_os = "windows")]
+                            Icon::Stop => Action::StopLoading,
+                            _ => {
+                                if ctx.input(|i| i.modifiers.shift) && is_web_url(&active.url) {
+                                    Action::HardReload
+                                } else {
+                                    Action::Reload
+                                }
+                            }
+                        });
                     }
                     if view.db.get_setting("show_home_button", "false") == "true"
                         && width > 420.0
@@ -422,72 +734,129 @@ impl NativeUi {
                             view.db.get_setting("home_page", "nexora://home"),
                         ));
                     }
-                    #[cfg(target_os = "windows")]
-                    if is_web_url(&active.url)
-                        && ui.button("Site").on_hover_text("Site settings").clicked()
+                    let ext = cfg!(target_os = "windows") && !view.private && width > 480.0;
+                    let trailing =
+                        36.0 * (1 + usize::from(width > 540.0) + usize::from(ext)) as f32;
+                    let available = (ui.available_width() - trailing).max(90.0);
+                    let (pill, _) = ui.allocate_exact_size(vec2(available, 34.0), Sense::hover());
+                    ui.painter().rect_filled(pill, 17.0, field);
                     {
-                        self.toggle(Panel::Site);
-                    }
-                    let home_width = if view.db.get_setting("show_home_button", "false") == "true"
-                        && width > 420.0
-                    {
-                        36.0
-                    } else {
-                        0.0
-                    };
-                    let site_width = if cfg!(target_os = "windows") && is_web_url(&active.url) {
-                        50.0
-                    } else {
-                        0.0
-                    };
-                    let profile_width = if width > 540.0 { 76.0 } else { 0.0 };
-                    let extension_width =
-                        if cfg!(target_os = "windows") && !view.private && width > 480.0 {
-                            34.0
+                        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(pill));
+                        let left = if internal_page(&active.url)
+                            && active.url != "nexora://home"
+                            && available > 210.0
+                        {
+                            if let Some(logo) = &self.home_logo {
+                                ui.painter().image(
+                                    logo.id(),
+                                    egui::Rect::from_center_size(
+                                        pill.left_center() + vec2(18.0, 0.0),
+                                        vec2(16.0, 16.0),
+                                    ),
+                                    egui::Rect::from_min_max(
+                                        egui::Pos2::ZERO,
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    Color32::WHITE,
+                                );
+                            }
+                            pill.left() + 36.0
+                        } else if !is_web_url(&active.url) && available > 210.0 {
+                            let center = pill.left_center() + vec2(17.0, -1.0);
+                            let stroke = Stroke::new(1.5_f32, ui.visuals().text_color());
+                            ui.painter().circle_stroke(center, 5.0, stroke);
+                            ui.painter().line_segment(
+                                [center + vec2(3.5, 3.5), center + vec2(8.0, 8.0)],
+                                stroke,
+                            );
+                            pill.left() + 34.0
                         } else {
-                            0.0
+                            pill.left() + 14.0
                         };
-                    let available =
-                        (width - 204.0 - home_width - site_width - profile_width - extension_width)
-                            .max(65.0);
-                    let edit = ui.add_sized(
-                        vec2(available, 30.0),
-                        egui::TextEdit::singleline(&mut self.address)
-                            .id_salt("omnibox")
-                            .hint_text("Search or enter an address")
-                            .margin(vec2(10.0, 5.0)),
-                    );
-                    if address_changed && !self.address_focus {
-                        edit.surrender_focus();
-                    }
-                    if self.address_focus {
-                        edit.request_focus();
-                        let mut state =
-                            egui::TextEdit::load_state(ctx, edit.id).unwrap_or_default();
-                        state
-                            .cursor
-                            .set_char_range(Some(egui::text::CCursorRange::two(
-                                egui::text::CCursor::new(0),
-                                egui::text::CCursor::new(self.address.chars().count()),
-                            )));
-                        state.store(ctx, edit.id);
-                        self.address_focus = false;
-                    }
-                    if edit.changed() && edit.has_focus() {
-                        self.panel =
-                            (!self.address.trim().is_empty()).then_some(Panel::Suggestions);
-                    }
-                    if enter_submitted(&edit) {
-                        actions.push(Action::Navigate(self.address.clone()));
-                        self.close_panel();
-                        edit.surrender_focus();
-                    }
-                    if ui
-                        .add_enabled(is_web_url(&active.url), icon_button(Icon::Star))
-                        .on_hover_text("Bookmark this page")
-                        .clicked()
-                    {
-                        self.bookmark(&active.url, &active.title, view.db);
+                        #[cfg(target_os = "windows")]
+                        let left = if is_web_url(&active.url) {
+                            let site = egui::Rect::from_center_size(
+                                pill.left_center() + vec2(17.0, 0.0),
+                                vec2(28.0, 28.0),
+                            );
+                            if ui
+                                .put(site, icon_button(Icon::Site))
+                                .on_hover_text("Site settings")
+                                .clicked()
+                            {
+                                self.toggle(Panel::Site);
+                            }
+                            site.right() + 6.0
+                        } else {
+                            left
+                        };
+                        let input = egui::Rect::from_min_max(
+                            egui::pos2(left, pill.top() + 2.0),
+                            pill.right_bottom() - vec2(37.0, 2.0),
+                        );
+                        let edit = ui.put(
+                            input,
+                            egui::TextEdit::singleline(&mut self.address)
+                                .id_salt("omnibox")
+                                .frame(false)
+                                .font(egui::FontId::proportional(14.0))
+                                .desired_width(input.width())
+                                .hint_text("Search or type a URL")
+                                .margin(vec2(0.0, 5.0)),
+                        );
+                        if edit.has_focus() {
+                            ui.painter().rect_stroke(
+                                pill,
+                                17.0,
+                                Stroke::new(
+                                    1.5_f32,
+                                    if dark {
+                                        Color32::from_rgb(168, 199, 250)
+                                    } else {
+                                        accent
+                                    },
+                                ),
+                            );
+                        }
+                        if address_changed && !self.address_focus {
+                            edit.surrender_focus();
+                        }
+                        if self.address_focus {
+                            edit.request_focus();
+                            let mut state =
+                                egui::TextEdit::load_state(ctx, edit.id).unwrap_or_default();
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    egui::text::CCursor::new(self.address.chars().count()),
+                                )));
+                            state.store(ctx, edit.id);
+                            self.address_focus = false;
+                        }
+                        if edit.changed() && edit.has_focus() {
+                            self.panel =
+                                (!self.address.trim().is_empty()).then_some(Panel::Suggestions);
+                        }
+                        if enter_submitted(&edit) {
+                            actions.push(Action::Navigate(self.address.clone()));
+                            self.close_panel();
+                            edit.surrender_focus();
+                        }
+                        if is_web_url(&active.url)
+                            && ui
+                                .put(
+                                    egui::Rect::from_center_size(
+                                        pill.right_center() - vec2(20.0, 0.0),
+                                        vec2(28.0, 28.0),
+                                    ),
+                                    icon_button(Icon::Star),
+                                )
+                                .on_hover_text("Bookmark this page")
+                                .clicked()
+                        {
+                            self.bookmark(&active.url, &active.title, view.db);
+                        }
                     }
                     #[cfg(target_os = "windows")]
                     if !view.private
@@ -499,19 +868,20 @@ impl NativeUi {
                     {
                         self.open_extensions(&mut actions);
                     }
+                    if width > 540.0
+                        && ui
+                            .add(icon_button(Icon::Profile(view.private)))
+                            .on_hover_text(if view.private { "Private" } else { "Profile" })
+                            .clicked()
+                    {
+                        self.toggle(Panel::Profile);
+                    }
                     if ui
                         .add(icon_button(Icon::Menu))
                         .on_hover_text("Nexora menu")
                         .clicked()
                     {
                         self.toggle(Panel::Menu);
-                    }
-                    if width > 540.0
-                        && ui
-                            .button(if view.private { "Private" } else { "Profile" })
-                            .clicked()
-                    {
-                        self.toggle(Panel::Profile);
                     }
                 });
             });
@@ -538,7 +908,12 @@ impl NativeUi {
         }
         let floating_panel = self.panel.is_some() && !is_web_url(&active.url);
         if self.panel.is_some() && !floating_panel {
-            let height = (ctx.screen_rect().height() * 0.48).clamp(100.0, 330.0);
+            let limit = match self.panel {
+                Some(Panel::Menu) => 710.0,
+                Some(Panel::Profile) => 320.0,
+                _ => 330.0,
+            };
+            let height = (ctx.screen_rect().height() - bottom - 12.0).clamp(60.0, limit);
             let panel = egui::TopBottomPanel::top("controls")
                 .exact_height(height)
                 .show(ctx, |ui| {
@@ -572,7 +947,7 @@ impl NativeUi {
                         egui::TextureOptions::LINEAR,
                     )
                 });
-                let rect = ui.max_rect();
+                let rect = ui.max_rect().expand(8.0);
                 let ratio = rect.width() / rect.height().max(1.0);
                 let image_ratio = 16.0 / 9.0;
                 let uv_size = if ratio > image_ratio {
@@ -618,12 +993,18 @@ impl NativeUi {
             };
             let left = left.min((bounds.right() - panel_width - 6.0).max(bounds.left()));
             let available_height = (bounds.bottom() - bottom - 12.0).max(24.0);
-            egui::Area::new(egui::Id::new("internal_popup"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(egui::pos2(left, bottom + 6.0))
-                .show(ctx, |ui| {
-                    self.draw_popup(ui, &view, &mut actions, panel_width, available_height);
-                });
+            egui::Area::new(egui::Id::new((
+                "internal_popup",
+                self.panel.as_ref().map(std::mem::discriminant),
+            )))
+            .default_size(vec2(panel_width, available_height))
+            .movable(false)
+            .fade_in(false)
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(left, bottom + 6.0))
+            .show(ctx, |ui| {
+                self.draw_popup(ui, &view, &mut actions, panel_width, available_height);
+            });
         }
         if self.panel != previous_panel {
             ctx.request_repaint();
@@ -634,7 +1015,8 @@ impl NativeUi {
     fn panel_width(&self) -> f32 {
         match self.panel.as_ref() {
             Some(Panel::Suggestions) => 560.0,
-            Some(Panel::Menu | Panel::Profile | Panel::Tab(_)) => 310.0,
+            Some(Panel::Menu | Panel::Profile) => 336.0,
+            Some(Panel::Tab(_)) => 310.0,
             _ => 380.0,
         }
     }
@@ -658,12 +1040,18 @@ impl NativeUi {
         width: f32,
         height: f32,
     ) {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.set_width((width - 16.0).max(1.0));
-            egui::ScrollArea::vertical()
-                .max_height((height - 16.0).max(20.0))
-                .show(ui, |ui| self.draw_panel(ui, view, actions));
-        });
+        ui.set_max_height(height);
+        egui::Frame::popup(ui.style())
+            .rounding(14.0)
+            .show(ui, |ui| {
+                ui.set_width((width - 16.0).max(1.0));
+                ui.spacing_mut().item_spacing.y = 1.0;
+                egui::ScrollArea::vertical()
+                    .id_salt(self.panel.as_ref().map(std::mem::discriminant))
+                    .min_scrolled_height(24.0)
+                    .max_height((height - 16.0).max(20.0))
+                    .show(ui, |ui| self.draw_panel(ui, view, actions));
+            });
     }
 
     fn draw_panel(&mut self, ui: &mut Ui, view: &BrowserView<'_>, actions: &mut Vec<Action>) {
@@ -671,7 +1059,7 @@ impl NativeUi {
             return;
         };
         let active = view.tabs.records().iter().find(|t| t.is_active).unwrap();
-        if panel != Panel::Menu {
+        if !matches!(panel, Panel::Menu | Panel::Profile) {
             ui.horizontal(|ui| {
                 ui.heading(match &panel {
                     Panel::Menu => "Nexora",
@@ -725,19 +1113,19 @@ impl NativeUi {
                         "Ctrl+Shift+O",
                         Action::Navigate("nexora://bookmarks".into()),
                     ),
+                    ("Reopen closed tab", "Ctrl+Shift+T", Action::ReopenClosedTab),
                     ("Settings", "", Action::Navigate("nexora://settings".into())),
                     ("Print", "Ctrl+P", Action::Print),
                     ("Developer tools", "F12", Action::DevTools),
                     ("Full screen", "F11", Action::ToggleFullscreen),
-                    ("Close window", "Ctrl+Shift+W", Action::CloseWindow),
                 ];
                 for (index, (label, shortcut, action)) in items.into_iter().enumerate() {
-                    if matches!(index, 3 | 6 | 10) {
+                    if matches!(index, 3 | 7) {
                         ui.separator();
                     }
                     let enabled = !matches!(action, Action::Print | Action::DevTools)
                         || is_web_url(&active.url);
-                    if menu_button(ui, label, shortcut, enabled) {
+                    if enabled && menu_button(ui, label, shortcut, true) {
                         actions.push(action);
                         self.close_panel();
                     }
@@ -793,37 +1181,88 @@ impl NativeUi {
                         }
                     });
                 }
+                ui.separator();
+                if menu_button(ui, "Close window", "Ctrl+Shift+W", true) {
+                    actions.push(Action::CloseWindow);
+                    self.close_panel();
+                }
             }
             Panel::Profile => {
-                for profile in view.db.get_profiles().unwrap_or_default() {
-                    let label = if profile.is_active {
-                        format!("{} · Current", profile.name)
-                    } else {
-                        profile.name
-                    };
-                    if ui
-                        .add_enabled(
-                            !profile.is_active && !view.private,
-                            egui::Button::new(label),
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::SwitchProfile(profile.id));
-                        self.close_panel();
+                let profiles = if view.private {
+                    Vec::new()
+                } else {
+                    view.db.get_profiles().unwrap_or_default()
+                };
+                let current = profiles.iter().find(|p| p.is_active);
+                let name = current.map(|p| p.name.as_str()).unwrap_or(if view.private {
+                    "Private window"
+                } else {
+                    "Local profile"
+                });
+                ui.vertical_centered(|ui| {
+                    ui.add_space(8.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(rect.center(), 24.0, ui.visuals().selection.bg_fill);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        name.chars()
+                            .next()
+                            .unwrap_or('N')
+                            .to_uppercase()
+                            .to_string(),
+                        egui::FontId::proportional(22.0),
+                        Color32::WHITE,
+                    );
+                    ui.add_space(5.0);
+                    ui.add(egui::Label::new(RichText::new(name).size(18.0).strong()).truncate());
+                    if !view.private {
+                        ui.weak("Local profile");
+                    }
+                    ui.add_space(8.0);
+                });
+                if current.is_some() && menu_button(ui, "Edit current profile", "", true) {
+                    self.draft_name = name.to_owned();
+                    self.panel = Some(Panel::ProfileName(false));
+                }
+                if menu_button(ui, "Settings", "", true) {
+                    actions.push(Action::Navigate("nexora://settings".into()));
+                    self.close_panel();
+                }
+                if !view.private {
+                    ui.separator();
+                    if profiles.len() > 1 {
+                        ui.weak("Other profiles");
+                    }
+                    for profile in profiles.into_iter().filter(|p| !p.is_active) {
+                        if menu_button(ui, &profile.name, "", true) {
+                            actions.push(Action::SwitchProfile(profile.id));
+                            self.close_panel();
+                        }
+                    }
+                    if menu_button(ui, "Add profile", "", true) {
+                        self.draft_name.clear();
+                        self.panel = Some(Panel::ProfileName(true));
                     }
                 }
-                if !view.private && ui.button("Add profile").clicked() {
-                    self.draft_name.clear();
-                    self.panel = Some(Panel::ProfileName(true));
-                }
-                if !view.private && ui.button("Edit current profile").clicked() {
-                    self.draft_name = view
-                        .db
-                        .get_active_profile()
-                        .ok()
-                        .flatten()
-                        .map_or_else(String::new, |p| p.name);
-                    self.panel = Some(Panel::ProfileName(false));
+                ui.separator();
+                if menu_button(
+                    ui,
+                    if view.private {
+                        "New window"
+                    } else {
+                        "New private window"
+                    },
+                    "",
+                    true,
+                ) {
+                    actions.push(if view.private {
+                        Action::NewWindow
+                    } else {
+                        Action::NewPrivateWindow
+                    });
+                    self.close_panel();
                 }
             }
             #[cfg(target_os = "windows")]
@@ -883,8 +1322,18 @@ impl NativeUi {
                     self.close_panel();
                     return;
                 };
+                if ui.button("New tab to the right").clicked() {
+                    actions.push(Action::NewTabAfter {
+                        id: id.clone(),
+                        url: "nexora://home".into(),
+                    });
+                    self.close_panel();
+                }
                 if ui.button("Duplicate tab").clicked() {
-                    actions.push(Action::NewTab(tab.url.clone()));
+                    actions.push(Action::NewTabAfter {
+                        id: id.clone(),
+                        url: tab.url.clone(),
+                    });
                     self.close_panel();
                 }
                 if ui
@@ -910,6 +1359,42 @@ impl NativeUi {
                         });
                         self.close_panel();
                     }
+                }
+                let other_tabs: Vec<_> = view
+                    .tabs
+                    .records()
+                    .iter()
+                    .filter(|tab| tab.id != id && !tab.pinned)
+                    .map(|tab| tab.id.clone())
+                    .collect();
+                if ui
+                    .add_enabled(
+                        !other_tabs.is_empty(),
+                        egui::Button::new("Close other tabs"),
+                    )
+                    .clicked()
+                {
+                    actions.extend(other_tabs.into_iter().map(Action::CloseTab));
+                    self.close_panel();
+                }
+                let right_tabs: Vec<_> = view
+                    .tabs
+                    .records()
+                    .iter()
+                    .skip_while(|tab| tab.id != id)
+                    .skip(1)
+                    .filter(|tab| !tab.pinned)
+                    .map(|tab| tab.id.clone())
+                    .collect();
+                if ui
+                    .add_enabled(
+                        !right_tabs.is_empty(),
+                        egui::Button::new("Close tabs to the right"),
+                    )
+                    .clicked()
+                {
+                    actions.extend(right_tabs.into_iter().map(Action::CloseTab));
+                    self.close_panel();
                 }
                 if ui.button("Close tab").clicked() {
                     actions.push(Action::CloseTab(id));
@@ -1190,7 +1675,7 @@ impl NativeUi {
             .id_salt("page_scroll")
             .show(ui, |ui| {
                 let mut contents = |ui: &mut Ui| {
-                    ui.add_space(18.0);
+                    ui.add_space(if page == "nexora://home" { 0.0 } else { 18.0 });
                     if !self.notice.is_empty() {
                         ui.horizontal(|ui| {
                             ui.label(&self.notice);
@@ -1201,37 +1686,56 @@ impl NativeUi {
                     }
                     match page {
                         "nexora://home" => {
-                            let width = (ui.ctx().screen_rect().width() - 32.0).min(560.0);
+                            let width = (ui.available_width() - 16.0).clamp(120.0, 560.0);
+                            let height = ui.ctx().available_rect().height();
+                            let compact = height < 300.0;
                             ui.vertical_centered(|ui| {
-                                ui.add_space((ui.ctx().screen_rect().height() * 0.16).min(130.0));
-                                if self.home_logo.is_none() {
-                                    self.home_logo = crate::favicon::decode_png(include_bytes!(
-                                        "../assets/icon-256.png"
-                                    ))
-                                    .map(|image| {
-                                        ui.ctx().load_texture(
-                                            "nexora-logo",
-                                            image,
-                                            egui::TextureOptions::LINEAR,
-                                        )
-                                    });
-                                }
-                                if let Some(logo) = &self.home_logo {
-                                    ui.add(
-                                        egui::Image::from_texture((logo.id(), vec2(64.0, 64.0)))
-                                            .rounding(32.0),
-                                    );
-                                }
-                                ui.heading(RichText::new("Nexora").size(36.0).strong());
-                                ui.add_space(16.0);
-                                let response = ui.add_sized(
-                                    vec2(width, 38.0),
-                                    egui::TextEdit::singleline(&mut self.page_query)
-                                        .hint_text("Search the web")
-                                        .margin(vec2(36.0, 8.0)),
+                                ui.add_space(
+                                    ((height - if compact { 165.0 } else { 270.0 }) * 0.36)
+                                        .clamp(0.0, 130.0),
                                 );
-                                let icon = egui::Rect::from_min_size(
-                                    response.rect.left_center() + vec2(2.0, -16.0),
+                                if !compact {
+                                    if let Some(logo) = &self.home_logo {
+                                        ui.add(
+                                            egui::Image::from_texture((
+                                                logo.id(),
+                                                vec2(64.0, 64.0),
+                                            ))
+                                            .rounding(32.0),
+                                        );
+                                    }
+                                }
+                                ui.heading(
+                                    RichText::new("Nexora")
+                                        .size(if compact { 22.0 } else { 36.0 })
+                                        .strong()
+                                        .color(if self.landscape.is_some() {
+                                            Color32::WHITE
+                                        } else {
+                                            ui.visuals().text_color()
+                                        }),
+                                );
+                                ui.add_space(if compact { 3.0 } else { 16.0 });
+
+                                let (bar, _) =
+                                    ui.allocate_exact_size(vec2(width, 42.0), Sense::hover());
+                                ui.painter()
+                                    .rect_filled(bar, 21.0, ui.visuals().extreme_bg_color);
+                                let mut search_ui =
+                                    ui.new_child(egui::UiBuilder::new().max_rect(bar));
+                                let response = search_ui.put(
+                                    egui::Rect::from_min_max(
+                                        bar.min + vec2(40.0, 4.0),
+                                        bar.max - vec2(16.0, 4.0),
+                                    ),
+                                    egui::TextEdit::singleline(&mut self.page_query)
+                                        .frame(false)
+                                        .margin(vec2(0.0, 8.0))
+                                        .desired_width(width - 56.0)
+                                        .hint_text("Search the web"),
+                                );
+                                let icon = egui::Rect::from_center_size(
+                                    bar.left_center() + vec2(21.0, 0.0),
                                     vec2(30.0, 32.0),
                                 );
                                 let search =
@@ -1250,7 +1754,7 @@ impl NativeUi {
                                     actions.push(Action::Navigate(self.page_query.clone()));
                                     self.page_query.clear();
                                 }
-                                ui.add_space(18.0);
+                                ui.add_space(if compact { 5.0 } else { 18.0 });
                                 let shortcuts: Vec<_> = view
                                     .db
                                     .get_bookmarks()
@@ -1279,7 +1783,7 @@ impl NativeUi {
                                                 if ui
                                                     .add_sized(
                                                         vec2(tile, 32.0),
-                                                        egui::Button::new(title),
+                                                        egui::Button::new(title).rounding(16.0),
                                                     )
                                                     .on_hover_text(&bookmark.title)
                                                     .clicked()
@@ -1291,7 +1795,8 @@ impl NativeUi {
                                             } else if ui
                                                 .add_sized(
                                                     vec2(tile, 32.0),
-                                                    egui::Button::new("Add shortcut"),
+                                                    egui::Button::new("Add shortcut")
+                                                        .rounding(16.0),
                                                 )
                                                 .clicked()
                                             {
@@ -1675,20 +2180,160 @@ fn enter_submitted(response: &egui::Response) -> bool {
 }
 
 fn menu_button(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
-    ui.add_enabled_ui(enabled, |ui| {
-        ui.add_sized(
-            vec2(ui.available_width(), 27.0),
-            egui::Button::new(label).shortcut_text(if shortcut.is_empty() {
-                " "
+    if !enabled {
+        return false;
+    }
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let p = ui.painter();
+    if response.hovered() || response.has_focus() {
+        p.rect_filled(rect, 7.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let color = ui.visuals().text_color();
+    let center = rect.left_center() + vec2(17.0, 0.0);
+    let stroke = Stroke::new(1.45_f32, color);
+    let line = |x: f32, y: f32, a: f32, b: f32| {
+        p.line_segment([center + vec2(x, y), center + vec2(a, b)], stroke);
+    };
+    let circle = |x: f32, y: f32, r: f32| {
+        p.circle_stroke(center + vec2(x, y), r, stroke);
+    };
+    let box_at = |w: f32, h: f32| {
+        p.rect_stroke(
+            egui::Rect::from_center_size(center, vec2(w, h)),
+            2.0,
+            stroke,
+        );
+    };
+    match label {
+        "New tab" | "Add profile" => {
+            line(-5., 0., 5., 0.);
+            line(0., -5., 0., 5.);
+            if label == "Add profile" {
+                circle(0., 0., 8.);
+            }
+        }
+        "New window" | "Close window" => {
+            box_at(15., 12.);
+            if label == "New window" {
+                line(-7., -2., 7., -2.);
             } else {
-                shortcut
-            }),
-        )
-        .clicked()
-    })
-    .inner
+                line(-3., -3., 3., 3.);
+                line(3., -3., -3., 3.);
+            }
+        }
+        "New private window" => {
+            circle(-4., 3., 3.);
+            circle(4., 3., 3.);
+            line(-1., 3., 1., 3.);
+            line(-8., -2., 8., -2.);
+            line(-4., -2., -3., -6.);
+            line(-3., -6., 3., -6.);
+            line(3., -6., 4., -2.);
+        }
+        "History" | "Reopen closed tab" => {
+            circle(0., 0., 7.);
+            line(0., -4., 0., 0.);
+            line(0., 0., 4., 2.);
+        }
+        "Downloads" => {
+            line(0., -7., 0., 3.);
+            line(-4., -1., 0., 3.);
+            line(4., -1., 0., 3.);
+            line(-6., 7., 6., 7.);
+        }
+        "Bookmarks" => {
+            for n in 0..10 {
+                let v = |i: i32| {
+                    let a = i as f32 * std::f32::consts::PI / 5.;
+                    vec2(a.sin(), -a.cos()) * if i % 2 == 0 { 8. } else { 4. }
+                };
+                p.line_segment([center + v(n), center + v(n + 1)], stroke);
+            }
+        }
+        "Settings" => {
+            circle(0., 0., 6.);
+            circle(0., 0., 2.);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                line(a.cos() * 6., a.sin() * 6., a.cos() * 8., a.sin() * 8.);
+            }
+        }
+        "Search tabs" => {
+            circle(-2., -2., 5.);
+            line(2., 2., 7., 7.);
+        }
+        "Clear browsing data" => {
+            box_at(10., 13.);
+            line(-7., -6., 7., -6.);
+            line(-2., -8., 2., -8.);
+            line(0., -3., 0., 3.);
+        }
+        "Password manager" => {
+            circle(-4., 0., 4.);
+            line(0., 0., 8., 0.);
+            line(6., 0., 6., 3.);
+        }
+        "Full screen" => {
+            for x in [-1., 1.] {
+                for y in [-1., 1.] {
+                    line(x * 7., y * 3., x * 7., y * 6.);
+                    line(x * 7., y * 6., x * 4., y * 6.);
+                }
+            }
+        }
+        "Developer tools" => {
+            for x in [-1., 1.] {
+                line(x * 3., -5., x * 8., 0.);
+                line(x * 8., 0., x * 3., 5.);
+            }
+        }
+        "Print" => {
+            box_at(15., 8.);
+            line(-5., -7., 5., -7.);
+            line(-5., 7., 5., 7.);
+        }
+        "Extensions" => {
+            box_at(12., 12.);
+            circle(0., -6., 2.);
+            circle(6., 0., 2.);
+        }
+        "Reader mode" | "Exit reader mode" => {
+            box_at(16., 12.);
+            line(0., -6., 0., 6.);
+        }
+        "Edit current profile" => {
+            line(-6., 5., 5., -6.);
+            line(-4., 7., 7., -4.);
+            line(5., -6., 7., -4.);
+            line(-6., 5., -4., 7.);
+        }
+        _ => {
+            circle(0., -4., 3.);
+            line(-6., 6., -4., 2.);
+            line(-4., 2., 4., 2.);
+            line(4., 2., 6., 6.);
+        }
+    }
+    let right = p.text(
+        rect.right_center() - vec2(10., 0.),
+        egui::Align2::RIGHT_CENTER,
+        shortcut,
+        egui::FontId::proportional(12.),
+        color.gamma_multiply(0.78),
+    );
+    let text = rect.left_center() + vec2(36., 0.);
+    let mut clip = rect.intersect(p.clip_rect());
+    clip.max.x = clip.max.x.min(right.left() - 6.);
+    p.with_clip_rect(clip).text(
+        text,
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.),
+        color,
+    );
+    response.clicked()
 }
-
 fn site_zoom(db: &NexoraDatabase, url: &str) -> u32 {
     url::Url::parse(url)
         .ok()
@@ -1736,9 +2381,9 @@ impl egui::Widget for IconButton {
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let visuals = ui.style().interact(&response);
         if response.hovered() || response.is_pointer_button_down_on() {
-            ui.painter().rect_filled(rect, 8.0, visuals.bg_fill);
+            ui.painter().rect_filled(rect, 14.0, visuals.bg_fill);
         }
-        let stroke = Stroke::new(1.8_f32, visuals.fg_stroke.color);
+        let stroke = Stroke::new(1.5_f32, visuals.fg_stroke.color);
         let center = rect.center();
         let point = |x: f32, y: f32| center + vec2(x, y);
         let line = |a: (f32, f32), b: (f32, f32)| {
@@ -1746,26 +2391,57 @@ impl egui::Widget for IconButton {
                 .line_segment([point(a.0, a.1), point(b.0, b.1)], stroke);
         };
         match self.0 {
+            Icon::Profile(private) => {
+                let fill = if private {
+                    Color32::from_rgb(98, 73, 148)
+                } else {
+                    Color32::from_rgb(56, 110, 181)
+                };
+                ui.painter().circle_filled(center, 11.0, fill);
+                ui.painter()
+                    .circle_filled(point(0.0, -3.0), 3.2, Color32::WHITE);
+                ui.painter().rect_filled(
+                    egui::Rect::from_center_size(point(0.0, 4.0), vec2(12.0, 5.0)),
+                    2.5,
+                    Color32::WHITE,
+                );
+            }
+            #[cfg(target_os = "windows")]
+            Icon::Site => {
+                for sign in [-1.0, 1.0] {
+                    line((0.0, sign * 3.0), (-6.0 * sign, sign * 3.0));
+                    ui.painter()
+                        .circle_stroke(point(sign * 3.5, sign * 3.0), 2.0, stroke);
+                }
+            }
             Icon::Back | Icon::Forward => {
                 let direction = if matches!(self.0, Icon::Back) {
                     -1.0
                 } else {
                     1.0
                 };
-                line((-7.0 * direction, 0.0), (7.0 * direction, 0.0));
-                line((7.0 * direction, 0.0), (1.0 * direction, -6.0));
-                line((7.0 * direction, 0.0), (1.0 * direction, 6.0));
+                line((-5.8 * direction, 0.0), (5.8 * direction, 0.0));
+                line((5.8 * direction, 0.0), (0.3 * direction, -5.5));
+                line((5.8 * direction, 0.0), (0.3 * direction, 5.5));
+            }
+            #[cfg(target_os = "windows")]
+            Icon::Stop => {
+                line((-5.0, -5.0), (5.0, 5.0));
+                line((-5.0, 5.0), (5.0, -5.0));
             }
             Icon::Reload => {
-                let points: Vec<_> = (0..=24)
+                let points: Vec<_> = (0..=32)
                     .map(|i| {
-                        let angle = -0.6 + i as f32 * 5.1 / 24.0;
-                        point(7.0 * angle.cos(), 7.0 * angle.sin())
+                        let angle = 0.2 + i as f32 * 5.31 / 32.0;
+                        point(5.4 * angle.cos(), 5.4 * angle.sin())
                     })
                     .collect();
                 ui.painter().add(egui::Shape::line(points, stroke));
-                line((5.8, -4.0), (2.0, -4.0));
-                line((5.8, -4.0), (5.8, -8.0));
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![point(6.0, -6.0), point(6.0, -1.0), point(1.0, -1.0)],
+                    stroke.color,
+                    Stroke::NONE,
+                ));
             }
             Icon::Home => {
                 line((-8.0, 0.0), (0.0, -8.0));
@@ -1795,9 +2471,14 @@ impl egui::Widget for IconButton {
                 line((-6.0, 0.0), (6.0, 0.0));
                 line((0.0, -6.0), (0.0, 6.0));
             }
-            Icon::Close => {
-                line((-5.0, -5.0), (5.0, 5.0));
-                line((-5.0, 5.0), (5.0, -5.0));
+            #[cfg(target_os = "windows")]
+            Icon::TabSearch => {
+                if !response.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 10.0, ui.visuals().window_fill);
+                }
+                line((-5.0, -2.0), (0.0, 3.0));
+                line((0.0, 3.0), (5.0, -2.0));
             }
             #[cfg(target_os = "windows")]
             Icon::Extensions => {
@@ -1828,14 +2509,21 @@ impl egui::Widget for IconButton {
             }
         }
         let label = match self.0 {
+            Icon::Profile(true) => "Private",
+            Icon::Profile(false) => "Profile",
+            #[cfg(target_os = "windows")]
+            Icon::Site => "Site settings",
             Icon::Back => "Back",
             Icon::Forward => "Forward",
             Icon::Reload => "Reload",
+            #[cfg(target_os = "windows")]
+            Icon::Stop => "Stop loading",
             Icon::Home => "Home",
             Icon::Star => "Bookmark",
             Icon::Menu => "Menu",
             Icon::Plus => "New tab",
-            Icon::Close => "Close tab",
+            #[cfg(target_os = "windows")]
+            Icon::TabSearch => "Search tabs",
             #[cfg(target_os = "windows")]
             Icon::Extensions => "Extensions",
         };
@@ -1844,6 +2532,38 @@ impl egui::Widget for IconButton {
         });
         response
     }
+}
+
+#[cfg(target_os = "windows")]
+fn window_control(ui: &mut Ui, kind: u8) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(46.0, 38.0), Sense::click());
+    if response.hovered() {
+        let fill = if kind == 2 {
+            Color32::from_rgb(196, 43, 28)
+        } else {
+            ui.visuals().widgets.hovered.bg_fill
+        };
+        ui.painter().rect_filled(rect, 0.0, fill);
+    }
+    let center = rect.center();
+    let stroke = Stroke::new(1.2_f32, ui.visuals().text_color());
+    match kind {
+        0 => ui
+            .painter()
+            .line_segment([center - vec2(4.5, 0.0), center + vec2(4.5, 0.0)], stroke),
+        1 => ui.painter().rect_stroke(
+            egui::Rect::from_center_size(center, vec2(10.0, 10.0)),
+            0.0,
+            stroke,
+        ),
+        _ => {
+            ui.painter()
+                .line_segment([center - vec2(4.0, 4.0), center + vec2(4.0, 4.0)], stroke);
+            ui.painter()
+                .line_segment([center + vec2(-4.0, 4.0), center + vec2(4.0, -4.0)], stroke)
+        }
+    };
+    response
 }
 
 #[cfg(test)]
