@@ -36,7 +36,7 @@ Name: "{group}\Nexora"; Filename: "{app}\Nexora.exe"
 Name: "{group}\Uninstall Nexora"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\Nexora.exe"; Description: "Open Nexora"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Nexora.exe"; Description: "Open Nexora"; Flags: nowait postinstall skipifsilent unchecked
 
 [Code]
 function WebView2Installed: Boolean;
