@@ -10,7 +10,8 @@ final class DownloadShelf: NSObject, ObservableObject, WKDownloadDelegate {
         let destination: (URL?) -> Void
     }
 
-    @Published private(set) var offer: Offer?
+    @Published private(set) var offers: [Offer] = []
+    var offer: Offer? { offers.first }
     @Published private(set) var files: [URL] = []
     @Published private(set) var status: String?
     private var active: [ObjectIdentifier: WKDownload] = [:]
@@ -56,17 +57,17 @@ final class DownloadShelf: NSObject, ObservableObject, WKDownloadDelegate {
     }
 
     func answer(_ accepted: Bool) {
-        guard let offer else { return }
-        self.offer = nil
+        guard !offers.isEmpty else { return }
+        let current = offers.removeFirst()
         guard accepted else {
-            offer.destination(nil)
+            current.destination(nil)
             return
         }
         do {
-            let target = try folder().appendingPathComponent(offer.name, isDirectory: false)
-            offer.destination(target)
+            let target = try folder().appendingPathComponent(current.name, isDirectory: false)
+            current.destination(target)
         } catch {
-            offer.destination(nil)
+            current.destination(nil)
             status = "Unduhan tidak dapat disimpan."
         }
     }
@@ -74,7 +75,7 @@ final class DownloadShelf: NSObject, ObservableObject, WKDownloadDelegate {
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                   suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
         let key = ObjectIdentifier(download)
-        guard offer == nil, let host = response.url?.host else {
+        guard let host = response.url?.host else {
             active.removeValue(forKey: key)
             completionHandler(nil)
             return
@@ -83,7 +84,7 @@ final class DownloadShelf: NSObject, ObservableObject, WKDownloadDelegate {
         let trimmed = suggestedFilename.components(separatedBy: unsafe).joined(separator: "_")
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
         let name = trimmed.isEmpty ? "unduhan" : String(trimmed.prefix(100))
-        offer = Offer(name: name, host: host) { [weak self] target in
+        offers.append(Offer(name: name, host: host) { [weak self] target in
             guard let self, let target else {
                 self?.active.removeValue(forKey: key)
                 completionHandler(nil)
@@ -94,7 +95,7 @@ final class DownloadShelf: NSObject, ObservableObject, WKDownloadDelegate {
             self.paths[key] = (partial, target)
             self.status = "Mengunduh \(name)…"
             completionHandler(partial)
-        }
+        })
     }
 
     func downloadDidFinish(_ download: WKDownload) {

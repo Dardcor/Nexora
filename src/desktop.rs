@@ -3,14 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     error::Error,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{mpsc, Arc},
     time::Duration,
 };
 use tao::event_loop::EventLoopProxy;
-
-#[cfg(target_os = "windows")]
-use std::{path::Path, time::Instant};
 
 use crate::commands::BrowserAction;
 
@@ -22,6 +19,9 @@ pub fn tab_title(url: &str) -> &str {
         "nexora://downloads" => "Downloads",
         "nexora://settings" => "Settings",
         "nexora://passwords" => "Password manager",
+        "nexora://extensions" => "Extensions",
+        "nexora://about" => "About Nexora",
+        "nexora://shortcuts" => "Keyboard shortcuts",
         _ => url,
     }
 }
@@ -79,39 +79,25 @@ pub fn suggestion_worker(
 }
 
 pub fn browsing_context(db: &NexoraDatabase, profile: &str, private: bool) -> wry::WebContext {
-    use sha2::{Digest, Sha256};
     let path = if private {
         None
     } else {
-        db.db_path.parent().map(|dir| {
-            dir.join("sites")
-                .join(format!("{:x}", Sha256::digest(profile)))
-        })
+        nexora::vault::storage::profile_sites_dir(&db.db_path, profile)
     };
+    if let Some(ref dir) = path {
+        let _ = nexora::vault::storage::ensure_private_dir(dir);
+    }
     wry::WebContext::new(path)
 }
 
 #[cfg(target_os = "windows")]
 pub fn private_webview_data_dir() -> Result<PathBuf, Box<dyn Error>> {
-    let path = std::env::temp_dir()
-        .join("Nexora")
-        .join("WebView2")
-        .join(format!("private-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&path)?;
-    Ok(path)
+    nexora::vault::storage::private_webview_data_dir()
 }
 
 #[cfg(target_os = "windows")]
 pub fn cleanup_private_webview_data_dir(path: &Path) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match std::fs::remove_dir_all(path) {
-            Ok(()) => return true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-            Err(_) => return false,
-        }
-    }
+    nexora::vault::storage::cleanup_private_webview_data_dir(path)
 }
 
 pub fn valid_setting(key: &str, value: &str, private: bool) -> bool {
@@ -131,6 +117,21 @@ pub fn valid_setting(key: &str, value: &str, private: bool) -> bool {
                 | "purple"
                 | "indigo"
         ),
+        "default_zoom" => value
+            .parse::<u32>()
+            .is_ok_and(|zoom| (25..=500).contains(&zoom)),
+        "custom_ntp_image" => {
+            value.is_empty()
+                || (value.len() <= 4096 && {
+                    let path = std::path::Path::new(value);
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    path.is_absolute() && path.is_file() && matches!(ext.as_str(), "png")
+                })
+        }
         "home_page" => valid_start_page(value),
         "download_directory" => {
             value.is_empty()
@@ -191,10 +192,16 @@ pub fn zoom_key(url: &str) -> Option<String> {
 }
 
 pub fn site_zoom(db: &NexoraDatabase, url: &str) -> u32 {
-    zoom_key(url)
-        .and_then(|key| db.get_setting(&key, "100").parse().ok())
+    let fallback = db
+        .get_setting("default_zoom", "100")
+        .parse::<u32>()
+        .ok()
         .filter(|v| (25..=500).contains(v))
-        .unwrap_or(100)
+        .unwrap_or(100);
+    zoom_key(url)
+        .and_then(|key| db.get_setting(&key, "").parse().ok())
+        .filter(|v| (25..=500).contains(v))
+        .unwrap_or(fallback)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -243,6 +250,131 @@ pub fn export_bookmarks(db: &NexoraDatabase) -> Result<PathBuf, Box<dyn Error>> 
         return Err(error.into());
     }
     Ok(path)
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn unescape_html(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+pub fn export_bookmarks_html(db: &NexoraDatabase) -> Result<PathBuf, Box<dyn Error>> {
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    let mut grouped: BTreeMap<String, Vec<nexora::vault::BookmarkRecord>> = BTreeMap::new();
+    for item in db.get_bookmarks()? {
+        if is_web_url(&item.url) {
+            grouped.entry(item.folder.clone()).or_default().push(item);
+        }
+    }
+    let mut html = String::from(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
+    );
+    for (folder, items) in grouped {
+        let is_bar = folder.eq_ignore_ascii_case(nexora::vault::BOOKMARKS_BAR_FOLDER);
+        if is_bar {
+            html.push_str(
+                "    <DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks Bar</H3>\n    <DL><p>\n",
+            );
+        } else {
+            html.push_str(&format!(
+                "    <DT><H3>{}</H3>\n    <DL><p>\n",
+                escape_html(&folder)
+            ));
+        }
+        for item in items {
+            let added = item.created_at / 1000;
+            html.push_str(&format!(
+                "        <DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
+                escape_html(&item.url),
+                added,
+                escape_html(&item.title)
+            ));
+        }
+        html.push_str("    </DL><p>\n");
+    }
+    html.push_str("</DL><p>\n");
+    let path = crate::downloads::unique_download(
+        &crate::downloads::download_dir(db),
+        "Nexora-bookmarks.html",
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)?;
+    if let Err(error) = file
+        .write_all(html.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(error.into());
+    }
+    Ok(path)
+}
+
+pub fn import_bookmarks_html(raw: &str, db: &NexoraDatabase) -> Result<usize, Box<dyn Error>> {
+    use regex::Regex;
+    if raw.len() > 2_000_000 {
+        return Err("Bookmark HTML file exceeds 2 MB".into());
+    }
+    let folder_re = Regex::new(r"(?is)<H3\b[^>]*>(.*?)</H3>")?;
+    let link_re = Regex::new(r#"(?is)<A\b[^>]*HREF\s*=\s*"([^"]+)"[^>]*>(.*?)</A>"#)?;
+    let dl_close_re = Regex::new(r"(?is)</DL>")?;
+    let mut stack: Vec<String> = vec![nexora::vault::BOOKMARKS_BAR_FOLDER.to_owned()];
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        if let Some(caps) = folder_re.captures(line) {
+            let name = unescape_html(caps[1].trim());
+            let clean = if name.is_empty() {
+                "Imported".to_owned()
+            } else {
+                name.chars().take(1024).collect()
+            };
+            stack.push(clean);
+            continue;
+        }
+        if let Some(caps) = link_re.captures(line) {
+            let url = unescape_html(caps[1].trim());
+            let title = unescape_html(caps[2].trim());
+            if is_web_url(&url) && title.len() <= 4096 {
+                let folder = stack
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| nexora::vault::BOOKMARKS_BAR_FOLDER.to_owned());
+                let title = if title.is_empty() { url.clone() } else { title };
+                rows.push((url, title, folder));
+            }
+            continue;
+        }
+        if dl_close_re.is_match(line) && stack.len() > 1 {
+            stack.pop();
+        }
+    }
+    Ok(db.import_bookmarks(&rows)?)
+}
+
+pub fn import_bookmarks_auto(raw: &str, db: &NexoraDatabase) -> Result<usize, Box<dyn Error>> {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        import_bookmarks(raw, db)
+    } else if trimmed.starts_with('<') {
+        import_bookmarks_html(raw, db)
+    } else {
+        Err("Unsupported bookmark file format".into())
+    }
 }
 
 pub fn import_bookmarks(raw: &str, db: &NexoraDatabase) -> Result<usize, Box<dyn Error>> {

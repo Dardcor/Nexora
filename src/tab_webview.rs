@@ -92,6 +92,11 @@ pub fn create(
     let download_proxy = proxy.clone();
     let finish_id = id.to_owned();
     let finish_proxy = proxy.clone();
+    let active_downloads: Arc<
+        parking_lot::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
+    > = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+    let finish_downloads = Arc::clone(&active_downloads);
+    let source_url_for_dl = url.to_owned();
     let nav_security = Arc::clone(&security);
     let view = WebViewBuilder::with_web_context(context)
         .with_bounds(bounds)
@@ -155,13 +160,20 @@ pub fn create(
                 &crate::downloads::download_dir(&download_db),
                 name,
             );
+            let dl_id = uuid::Uuid::new_v4().to_string();
             *path = target.clone();
-            let _ = download_db.record_download(
-                &uuid::Uuid::new_v4().to_string(),
+            active_downloads
+                .lock()
+                .insert(target.clone(), dl_id.clone());
+            let _ = download_db.record_download_full(
+                &dl_id,
                 &target.file_name().unwrap_or_default().to_string_lossy(),
                 &url,
                 &target.to_string_lossy(),
                 "downloading",
+                0,
+                "",
+                &source_url_for_dl,
             );
             let _ = download_proxy.send_event(BrowserAction::DownloadActivity {
                 tab_id: download_id.clone(),
@@ -169,14 +181,18 @@ pub fn create(
             });
             true
         })
-        .with_download_completed_handler(move |_, path, success| {
+        .with_download_completed_handler(move |url, path, success| {
             if let Some(path) = path {
                 let size = std::fs::metadata(&path).map_or(0, |m| m.len() as i64);
-                let _ = finish_db.update_download_status(
-                    &path.to_string_lossy(),
-                    if success { "completed" } else { "failed" },
-                    size,
-                );
+                let status = if success { "completed" } else { "failed" };
+                let err = if success { "" } else { "Download interrupted" };
+                if let Some(dl_id) = finish_downloads.lock().remove(&path) {
+                    let _ = finish_db.update_download_by_id(&dl_id, status, size, err);
+                } else {
+                    let _ = finish_db.update_download_status(&path.to_string_lossy(), status, size);
+                }
+            } else {
+                let _ = finish_db.update_download_status(&url, "failed", 0);
             }
             let _ = finish_proxy.send_event(BrowserAction::DownloadActivity {
                 tab_id: finish_id.clone(),
@@ -220,6 +236,7 @@ pub fn create(
         crate::native_windows::watch_navigation(&view, id, proxy.clone())?;
         crate::native_windows::watch_shortcuts(&view, id, proxy.clone())?;
         crate::native_windows::watch_media(&view, id, proxy.clone());
+        crate::native_windows::watch_fullscreen(&view, proxy.clone());
         crate::native_windows::watch_resources(&view, id, Arc::clone(&security), proxy.clone())?;
         crate::native_windows::watch_permissions(&view, security, db, proxy)?;
     }

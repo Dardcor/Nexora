@@ -69,19 +69,47 @@ impl NativeGraphics {
         };
         let painter = Painter::new(Arc::new(gl), "", None, false)?;
         let ui = egui::Context::default();
-        #[cfg(target_os = "windows")]
-        if let Some(bytes) = std::env::var_os("WINDIR").and_then(|root| {
-            std::fs::read(std::path::PathBuf::from(root).join("Fonts/segoeui.ttf")).ok()
-        }) {
+        let system_font = {
+            #[cfg(target_os = "windows")]
+            {
+                std::env::var_os("WINDIR")
+                    .and_then(|root| {
+                        std::fs::read(std::path::PathBuf::from(root).join("Fonts/segoeui.ttf")).ok()
+                    })
+                    .map(|bytes| ("Segoe UI", bytes))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                [
+                    "/System/Library/Fonts/Supplemental/Arial.ttf",
+                    "/System/Library/Fonts/Helvetica.ttc",
+                ]
+                .into_iter()
+                .find_map(|path| std::fs::read(path).ok())
+                .map(|bytes| ("System Sans", bytes))
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                [
+                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                ]
+                .into_iter()
+                .find_map(|path| std::fs::read(path).ok())
+                .map(|bytes| ("System Sans", bytes))
+            }
+        };
+        if let Some((name, bytes)) = system_font {
             let mut fonts = egui::FontDefinitions::default();
             fonts
                 .font_data
-                .insert("Segoe UI".into(), egui::FontData::from_owned(bytes));
+                .insert(name.into(), egui::FontData::from_owned(bytes));
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
-                .insert(0, "Segoe UI".into());
+                .insert(0, name.into());
             ui.set_fonts(fonts);
         }
         let scale = window.scale_factor() as f32;

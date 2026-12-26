@@ -6,6 +6,7 @@ use url::Url;
 
 pub struct NexoraShield {
     blocked_domains: HashSet<String>,
+    custom_domains: RwLock<HashSet<String>>,
     blocked_patterns: Vec<String>,
     pub blocked_count: AtomicUsize,
     exceptions: RwLock<HashSet<String>>,
@@ -22,6 +23,7 @@ impl NexoraShield {
     pub fn new() -> Self {
         let mut shield = Self {
             blocked_domains: HashSet::with_capacity(512),
+            custom_domains: RwLock::new(HashSet::new()),
             blocked_patterns: Vec::with_capacity(64),
             blocked_count: AtomicUsize::new(0),
             exceptions: RwLock::new(HashSet::new()),
@@ -120,9 +122,10 @@ impl NexoraShield {
         }
         if let Ok(url) = Url::parse(url_str) {
             if let Some(host) = url.host_str() {
+                let custom = self.custom_domains.read();
                 let mut domain = host;
                 loop {
-                    if self.blocked_domains.contains(domain) {
+                    if self.blocked_domains.contains(domain) || custom.contains(domain) {
                         return true;
                     }
                     let Some((_, remaining)) = domain.split_once('.') else {
@@ -141,8 +144,72 @@ impl NexoraShield {
         false
     }
 
-    pub fn add_blocked_domain(&mut self, domain: &str) {
-        self.blocked_domains.insert(domain.to_lowercase());
+    pub fn normalize_rule(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('!')
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('[')
+            || trimmed.contains("##")
+            || trimmed.contains("#@#")
+        {
+            return None;
+        }
+        let candidate = trimmed
+            .strip_prefix("||")
+            .unwrap_or(trimmed)
+            .split('^')
+            .next()
+            .unwrap_or("")
+            .split('$')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .trim_start_matches("www.")
+            .to_ascii_lowercase();
+        if candidate.is_empty()
+            || candidate.len() > 253
+            || !candidate.contains('.')
+            || candidate.contains('/')
+            || candidate.contains('*')
+            || !candidate
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
+            return None;
+        }
+        Some(candidate)
+    }
+
+    pub fn add_blocked_domain(&self, domain: &str) -> Option<String> {
+        let normalized = Self::normalize_rule(domain)?;
+        self.custom_domains.write().insert(normalized.clone());
+        Some(normalized)
+    }
+
+    pub fn remove_blocked_domain(&self, domain: &str) {
+        if let Some(normalized) = Self::normalize_rule(domain) {
+            self.custom_domains.write().remove(&normalized);
+        }
+    }
+
+    pub fn custom_domains(&self) -> Vec<String> {
+        let mut items: Vec<_> = self.custom_domains.read().iter().cloned().collect();
+        items.sort();
+        items
+    }
+
+    pub fn import_filter_list(&self, raw: &str) -> Vec<String> {
+        let mut added = Vec::new();
+        let mut custom = self.custom_domains.write();
+        for line in raw.lines().take(50_000) {
+            if let Some(domain) = Self::normalize_rule(line) {
+                if custom.insert(domain.clone()) {
+                    added.push(domain);
+                }
+            }
+        }
+        added
     }
 
     pub fn site_origin(url: &str) -> Option<String> {

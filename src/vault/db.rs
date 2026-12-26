@@ -1,5 +1,4 @@
 use chrono::Utc;
-use directories::ProjectDirs;
 use parking_lot::Mutex;
 use rusqlite::{
     params, Connection, OptionalExtension, Result as SqlResult, Row, Transaction,
@@ -11,6 +10,9 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use super::crypto::VaultCrypto;
+use super::storage;
+
+pub const BOOKMARKS_BAR_FOLDER: &str = "Bookmarks Bar";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryRecord {
@@ -41,6 +43,28 @@ pub struct DownloadRecord {
     pub file_size: i64,
     pub status: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub bytes_received: i64,
+    #[serde(default)]
+    pub bytes_total: i64,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub source_page: String,
+    #[serde(default)]
+    pub error_message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedTabRecord {
+    pub id: i64,
+    pub profile_id: String,
+    pub url: String,
+    pub title: String,
+    pub favicon: String,
+    pub group_id: Option<String>,
+    pub tab_order: i32,
+    pub closed_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,16 +84,6 @@ pub struct ProfileRecord {
     pub color: String,
     pub is_active: bool,
     pub created_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SecureVaultRecord {
-    pub id: String,
-    pub category: String,
-    pub identifier: String,
-    pub ciphertext: Vec<u8>,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,24 +119,20 @@ pub struct NexoraDatabase {
     pub db_path: PathBuf,
 }
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 impl NexoraDatabase {
     fn data_directory(custom_dir: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        match custom_dir {
-            Some(dir) => Ok(dir),
-            None => Ok(ProjectDirs::from("com", "Dardcor", "Nexora")
-                .ok_or("Cannot determine user application directory")?
-                .data_local_dir()
-                .to_path_buf()),
-        }
+        storage::data_dir(custom_dir)
     }
 
     pub fn init(custom_dir: Option<PathBuf>) -> Result<Self, Box<dyn std::error::Error>> {
         let dir = Self::data_directory(custom_dir)?;
-        fs::create_dir_all(&dir)?;
+        storage::ensure_private_dir(&dir)?;
         let path = dir.join("nexora.db");
-        Self::setup_connection(Connection::open(&path)?, path)
+        let db = Self::setup_connection(Connection::open(&path)?, path.clone())?;
+        storage::harden_private_file(&path);
+        Ok(db)
     }
 
     pub fn private_with_settings_for_profile(
@@ -179,6 +189,17 @@ impl NexoraDatabase {
              PRAGMA secure_delete = ON;",
         )?;
 
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(format!("Unsupported Nexora database version {version}").into());
+        }
+        if version == 1 && db_path.is_file() {
+            let backup = db_path.with_extension("db.v1.bak");
+            if !backup.exists() {
+                let _ = fs::copy(&db_path, &backup);
+                storage::harden_private_file(&backup);
+            }
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > SCHEMA_VERSION {
@@ -186,6 +207,10 @@ impl NexoraDatabase {
         }
         if version == 0 {
             Self::migrate_profiles(&tx)?;
+            Self::migrate_v2(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else if version == 1 {
+            Self::migrate_v2(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         let profile_id: String =
@@ -197,6 +222,65 @@ impl NexoraDatabase {
             session: Mutex::new(Session { conn, profile_id }),
             db_path,
         })
+    }
+
+    fn ensure_column(
+        tx: &Transaction<'_>,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> SqlResult<()> {
+        let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        drop(stmt);
+        if !exists {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn migrate_v2(tx: &Transaction<'_>) -> SqlResult<()> {
+        tx.execute(
+            "UPDATE bookmarks SET folder = ?1 WHERE lower(folder) = lower(?1)",
+            [BOOKMARKS_BAR_FOLDER],
+        )?;
+        Self::ensure_column(
+            tx,
+            "downloads",
+            "bytes_received",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(tx, "downloads", "bytes_total", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column(tx, "downloads", "mime_type", "TEXT NOT NULL DEFAULT ''")?;
+        Self::ensure_column(tx, "downloads", "source_page", "TEXT NOT NULL DEFAULT ''")?;
+        Self::ensure_column(tx, "downloads", "error_message", "TEXT NOT NULL DEFAULT ''")?;
+        Self::ensure_column(tx, "open_tabs", "window_id", "TEXT NOT NULL DEFAULT 'main'")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS tabs_by_window ON open_tabs(profile_id, window_id, tab_order);
+             CREATE TABLE IF NOT EXISTS closed_tabs (
+                 profile_id TEXT NOT NULL REFERENCES profiles(id),
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 url TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 favicon TEXT NOT NULL DEFAULT '',
+                 group_id TEXT,
+                 tab_order INTEGER NOT NULL DEFAULT 0,
+                 closed_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS closed_tabs_by_time ON closed_tabs(profile_id, closed_at);
+             CREATE TABLE IF NOT EXISTS custom_block_rules (
+                 profile_id TEXT NOT NULL REFERENCES profiles(id),
+                 rule TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (profile_id, rule)
+             );",
+        )?;
+        Ok(())
     }
 
     fn migrate_profiles(tx: &Transaction<'_>) -> SqlResult<()> {
@@ -454,15 +538,36 @@ impl NexoraDatabase {
         self.clear_browsing_data(0, true, false)
     }
 
-    pub fn clear_history_range(&self, since_timestamp: i64) -> SqlResult<usize> {
-        if since_timestamp < 0 {
-            return Err(rusqlite::Error::IntegralValueOutOfRange(0, since_timestamp));
+    pub fn update_history_title_for_url(&self, url: &str, title: &str) -> SqlResult<()> {
+        if title.trim().is_empty() {
+            return Ok(());
         }
         let db = self.session.lock();
         db.conn.execute(
-            "DELETE FROM history WHERE profile_id = ?1 AND (?2 = 0 OR visit_time >= ?2)",
-            params![db.profile_id, since_timestamp],
-        )
+            "UPDATE history SET title = ?1 WHERE id = (
+                SELECT id FROM history WHERE profile_id = ?2 AND url = ?3
+                ORDER BY id DESC LIMIT 1
+             )",
+            params![title, db.profile_id, url],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_history_urls(&self, ids: &[i64]) -> SqlResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.session.lock();
+        let profile = db.profile_id.clone();
+        let tx = db.conn.transaction()?;
+        for &id in ids {
+            tx.execute(
+                "DELETE FROM history WHERE profile_id = ?1 AND url =
+                 (SELECT url FROM history WHERE profile_id = ?1 AND id = ?2)",
+                params![profile, id],
+            )?;
+        }
+        tx.commit()
     }
 
     pub fn clear_browsing_data(&self, hours: i64, history: bool, downloads: bool) -> SqlResult<()> {
@@ -580,7 +685,45 @@ impl NexoraDatabase {
     }
 
     pub fn get_bookmarks_bar(&self) -> SqlResult<Vec<BookmarkRecord>> {
-        self.bookmarks_in_folder(Some("Bookmarks Bar"))
+        let db = self.session.lock();
+        let mut stmt = db.conn.prepare(
+            "SELECT id, url, title, folder, created_at, favicon FROM bookmarks
+             WHERE profile_id = ?1 AND folder = ?2 COLLATE NOCASE ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map(
+            params![db.profile_id, BOOKMARKS_BAR_FOLDER],
+            Self::bookmark_from_row,
+        )?;
+        rows.collect()
+    }
+
+    pub fn bookmark_folders(&self) -> SqlResult<Vec<String>> {
+        let db = self.session.lock();
+        let mut stmt = db.conn.prepare(
+            "SELECT DISTINCT folder FROM bookmarks WHERE profile_id = ?1 ORDER BY folder COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([&db.profile_id], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    pub fn rename_bookmark_folder(&self, old_name: &str, new_name: &str) -> SqlResult<usize> {
+        let clean = new_name.trim();
+        if clean.is_empty() || clean.len() > 1024 {
+            return Ok(0);
+        }
+        let db = self.session.lock();
+        db.conn.execute(
+            "UPDATE bookmarks SET folder = ?1 WHERE profile_id = ?2 AND folder = ?3",
+            params![clean, db.profile_id, old_name],
+        )
+    }
+
+    pub fn delete_bookmark_folder(&self, folder: &str) -> SqlResult<usize> {
+        let db = self.session.lock();
+        db.conn.execute(
+            "UPDATE bookmarks SET folder = ?1 WHERE profile_id = ?2 AND folder = ?3",
+            params!["Other Bookmarks", db.profile_id, folder],
+        )
     }
 
     fn bookmarks_in_folder(&self, folder: Option<&str>) -> SqlResult<Vec<BookmarkRecord>> {
@@ -610,11 +753,68 @@ impl NexoraDatabase {
         target_path: &str,
         status: &str,
     ) -> SqlResult<()> {
+        self.record_download_full(id, filename, url, target_path, status, 0, "", "")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_download_full(
+        &self,
+        id: &str,
+        filename: &str,
+        url: &str,
+        target_path: &str,
+        status: &str,
+        bytes_total: i64,
+        mime_type: &str,
+        source_page: &str,
+    ) -> SqlResult<()> {
         let db = self.session.lock();
         db.conn.execute(
-            "INSERT OR REPLACE INTO downloads (profile_id, id, filename, url, target_path, file_size, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
-            params![db.profile_id, id, filename, url, target_path, status, Utc::now().timestamp_millis()],
+            "INSERT OR REPLACE INTO downloads
+             (profile_id, id, filename, url, target_path, file_size, status, created_at, bytes_received, bytes_total, mime_type, source_page, error_message)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9, ?10, '')",
+            params![
+                db.profile_id,
+                id,
+                filename,
+                url,
+                target_path,
+                status,
+                Utc::now().timestamp_millis(),
+                bytes_total,
+                mime_type,
+                source_page
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_progress(
+        &self,
+        id: &str,
+        bytes_received: i64,
+        bytes_total: i64,
+    ) -> SqlResult<()> {
+        let db = self.session.lock();
+        db.conn.execute(
+            "UPDATE downloads SET bytes_received = ?1, bytes_total = ?2 WHERE profile_id = ?3 AND id = ?4",
+            params![bytes_received, bytes_total, db.profile_id, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_by_id(
+        &self,
+        id: &str,
+        status: &str,
+        file_size: i64,
+        error_message: &str,
+    ) -> SqlResult<()> {
+        let db = self.session.lock();
+        db.conn.execute(
+            "UPDATE downloads SET status = ?1, file_size = ?2, bytes_received = CASE WHEN ?2 > bytes_received THEN ?2 ELSE bytes_received END, error_message = ?3
+             WHERE profile_id = ?4 AND id = ?5",
+            params![status, file_size, error_message, db.profile_id, id],
         )?;
         Ok(())
     }
@@ -636,10 +836,26 @@ impl NexoraDatabase {
         Ok(())
     }
 
+    pub fn delete_download(&self, id: &str) -> SqlResult<bool> {
+        let db = self.session.lock();
+        Ok(db.conn.execute(
+            "DELETE FROM downloads WHERE profile_id = ?1 AND id = ?2",
+            params![db.profile_id, id],
+        )? > 0)
+    }
+
+    pub fn clear_completed_downloads(&self) -> SqlResult<usize> {
+        let db = self.session.lock();
+        db.conn.execute(
+            "DELETE FROM downloads WHERE profile_id = ?1 AND status != 'downloading'",
+            [&db.profile_id],
+        )
+    }
+
     pub fn get_downloads(&self) -> SqlResult<Vec<DownloadRecord>> {
         let db = self.session.lock();
         let mut stmt = db.conn.prepare(
-            "SELECT id, filename, url, target_path, file_size, status, created_at
+            "SELECT id, filename, url, target_path, file_size, status, created_at, bytes_received, bytes_total, mime_type, source_page, error_message
              FROM downloads WHERE profile_id = ?1 ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([&db.profile_id], |row| {
@@ -651,13 +867,14 @@ impl NexoraDatabase {
                 file_size: row.get(4)?,
                 status: row.get(5)?,
                 created_at: row.get(6)?,
+                bytes_received: row.get(7)?,
+                bytes_total: row.get(8)?,
+                mime_type: row.get(9)?,
+                source_page: row.get(10)?,
+                error_message: row.get(11)?,
             })
         })?;
         rows.collect()
-    }
-
-    pub fn clear_downloads(&self) -> SqlResult<()> {
-        self.clear_browsing_data(0, false, true)
     }
 
     pub fn get_omnibox_suggestions(&self, query: &str) -> SqlResult<Vec<OmniboxMatch>> {
@@ -807,6 +1024,46 @@ impl NexoraDatabase {
             .unwrap_or(0)
     }
 
+    pub fn get_shield_top_domains(&self, limit: usize) -> SqlResult<Vec<(String, i64)>> {
+        let db = self.session.lock();
+        let mut stmt = db.conn.prepare(
+            "SELECT blocked_domain, COUNT(*) AS cnt FROM shield_stats
+             WHERE profile_id = ?1 GROUP BY blocked_domain ORDER BY cnt DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![db.profile_id, i64::try_from(limit).unwrap_or(20)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        rows.collect()
+    }
+
+    pub fn get_custom_block_rules(&self) -> SqlResult<Vec<String>> {
+        let db = self.session.lock();
+        let mut stmt = db
+            .conn
+            .prepare("SELECT rule FROM custom_block_rules WHERE profile_id = ?1 ORDER BY rule")?;
+        let rows = stmt.query_map([&db.profile_id], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    pub fn add_custom_block_rule(&self, rule: &str) -> SqlResult<()> {
+        let db = self.session.lock();
+        db.conn.execute(
+            "INSERT OR IGNORE INTO custom_block_rules (profile_id, rule, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![db.profile_id, rule, Utc::now().timestamp_millis()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_custom_block_rule(&self, rule: &str) -> SqlResult<bool> {
+        let db = self.session.lock();
+        Ok(db.conn.execute(
+            "DELETE FROM custom_block_rules WHERE profile_id = ?1 AND rule = ?2",
+            params![db.profile_id, rule],
+        )? > 0)
+    }
+
     pub fn get_profiles(&self) -> SqlResult<Vec<ProfileRecord>> {
         let db = self.session.lock();
         let mut stmt = db.conn.prepare(
@@ -910,13 +1167,33 @@ impl NexoraDatabase {
         Ok(())
     }
 
-    pub fn sign_out(&self) -> SqlResult<()> {
-        let db = self.session.lock();
-        db.conn.execute(
-            "UPDATE profiles SET email = '', badge = '', avatar_url = '' WHERE id = ?1",
-            [&db.profile_id],
-        )?;
-        Ok(())
+    pub fn delete_profile(&self, id: &str) -> SqlResult<bool> {
+        let mut db = self.session.lock();
+        if db.profile_id == id {
+            return Ok(false);
+        }
+        let tx = db.conn.transaction()?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
+        if count <= 1 {
+            return Ok(false);
+        }
+        for table in [
+            "history",
+            "bookmarks",
+            "downloads",
+            "settings",
+            "shield_stats",
+            "secure_vault",
+            "tab_groups",
+            "open_tabs",
+            "closed_tabs",
+            "custom_block_rules",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE profile_id = ?1"), [id])?;
+        }
+        let removed = tx.execute("DELETE FROM profiles WHERE id = ?1", [id])? > 0;
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn save_secure_secret(
@@ -964,16 +1241,28 @@ impl NexoraDatabase {
     }
 
     pub fn save_open_tabs(&self, tabs: &[OpenTabRecord], profile_id: &str) -> SqlResult<()> {
+        self.save_open_tabs_for_window(tabs, profile_id, "main")
+    }
+
+    pub fn save_open_tabs_for_window(
+        &self,
+        tabs: &[OpenTabRecord],
+        profile_id: &str,
+        window_id: &str,
+    ) -> SqlResult<()> {
         let mut db = self.session.lock();
         if profile_id != db.profile_id || tabs.iter().any(|tab| tab.profile_id != profile_id) {
             return Err(rusqlite::Error::InvalidParameterName("profile_id".into()));
         }
         let tx = db.conn.transaction()?;
-        tx.execute("DELETE FROM open_tabs WHERE profile_id = ?1", [profile_id])?;
+        tx.execute(
+            "DELETE FROM open_tabs WHERE profile_id = ?1 AND window_id = ?2",
+            params![profile_id, window_id],
+        )?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO open_tabs (id, profile_id, url, title, favicon, pinned, tab_order, group_id, is_active, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO open_tabs (id, profile_id, window_id, url, title, favicon, pinned, tab_order, group_id, is_active, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             for (idx, tab) in tabs.iter().enumerate() {
                 let order = i32::try_from(idx)
@@ -981,6 +1270,7 @@ impl NexoraDatabase {
                 stmt.execute(params![
                     tab.id,
                     profile_id,
+                    window_id,
                     tab.url,
                     tab.title,
                     tab.favicon,
@@ -996,15 +1286,23 @@ impl NexoraDatabase {
     }
 
     pub fn get_open_tabs(&self, profile_id: Option<&str>) -> SqlResult<Vec<OpenTabRecord>> {
+        self.get_open_tabs_for_window(profile_id, "main")
+    }
+
+    pub fn get_open_tabs_for_window(
+        &self,
+        profile_id: Option<&str>,
+        window_id: &str,
+    ) -> SqlResult<Vec<OpenTabRecord>> {
         let db = self.session.lock();
         if profile_id.is_some_and(|id| id != db.profile_id) {
             return Err(rusqlite::Error::InvalidParameterName("profile_id".into()));
         }
         let mut stmt = db.conn.prepare(
             "SELECT id, profile_id, url, title, favicon, pinned, tab_order, group_id, is_active, created_at
-             FROM open_tabs WHERE profile_id = ?1 ORDER BY tab_order",
+             FROM open_tabs WHERE profile_id = ?1 AND window_id = ?2 ORDER BY tab_order",
         )?;
-        let rows = stmt.query_map([&db.profile_id], |row| {
+        let rows = stmt.query_map(params![&db.profile_id, window_id], |row| {
             Ok(OpenTabRecord {
                 id: row.get(0)?,
                 profile_id: row.get(1)?,
@@ -1018,6 +1316,86 @@ impl NexoraDatabase {
                 created_at: row.get(9)?,
             })
         })?;
+        rows.collect()
+    }
+
+    pub fn push_closed_tab(&self, tab: &OpenTabRecord) -> SqlResult<()> {
+        let mut db = self.session.lock();
+        let profile = db.profile_id.clone();
+        let tx = db.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO closed_tabs (profile_id, url, title, favicon, group_id, tab_order, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                profile,
+                tab.url,
+                tab.title,
+                tab.favicon,
+                tab.group_id,
+                tab.tab_order,
+                Utc::now().timestamp_millis()
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM closed_tabs WHERE profile_id = ?1 AND id NOT IN (
+                SELECT id FROM closed_tabs WHERE profile_id = ?1 ORDER BY id DESC LIMIT 50
+             )",
+            [&profile],
+        )?;
+        tx.commit()
+    }
+
+    pub fn pop_closed_tab(&self) -> SqlResult<Option<ClosedTabRecord>> {
+        let mut db = self.session.lock();
+        let profile = db.profile_id.clone();
+        let tx = db.conn.transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT id, profile_id, url, title, favicon, group_id, tab_order, closed_at
+                 FROM closed_tabs WHERE profile_id = ?1 ORDER BY id DESC LIMIT 1",
+                [&profile],
+                |row| {
+                    Ok(ClosedTabRecord {
+                        id: row.get(0)?,
+                        profile_id: row.get(1)?,
+                        url: row.get(2)?,
+                        title: row.get(3)?,
+                        favicon: row.get(4)?,
+                        group_id: row.get(5)?,
+                        tab_order: row.get(6)?,
+                        closed_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ref item) = row {
+            tx.execute("DELETE FROM closed_tabs WHERE id = ?1", [item.id])?;
+        }
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn get_closed_tabs(&self, limit: usize) -> SqlResult<Vec<ClosedTabRecord>> {
+        let db = self.session.lock();
+        let mut stmt = db.conn.prepare(
+            "SELECT id, profile_id, url, title, favicon, group_id, tab_order, closed_at
+             FROM closed_tabs WHERE profile_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![db.profile_id, i64::try_from(limit).unwrap_or(20)],
+            |row| {
+                Ok(ClosedTabRecord {
+                    id: row.get(0)?,
+                    profile_id: row.get(1)?,
+                    url: row.get(2)?,
+                    title: row.get(3)?,
+                    favicon: row.get(4)?,
+                    group_id: row.get(5)?,
+                    tab_order: row.get(6)?,
+                    closed_at: row.get(7)?,
+                })
+            },
+        )?;
         rows.collect()
     }
 
@@ -1348,12 +1726,61 @@ mod tests {
         assert!(active.is_some());
         assert_eq!(active.unwrap().name, "Person 1");
 
-        db.sign_out().unwrap();
-        let after_signout = db.get_active_profile().unwrap().unwrap();
-        assert_eq!(after_signout.email, "");
+        let temp_prof = db.add_profile("Temp", "", "", "teal").unwrap();
+        assert!(!db.delete_profile("prof-default").unwrap());
+        assert!(db.delete_profile(&temp_prof.id).unwrap());
 
+        db.add_bookmark("https://example.net", "Lower Bar", "Bookmarks bar")
+            .unwrap();
         let bar_bookmarks = db.get_bookmarks_bar().unwrap();
-        assert!(!bar_bookmarks.is_empty());
+        assert!(bar_bookmarks
+            .iter()
+            .any(|b| b.url == "https://rust-lang.org"));
+        assert!(bar_bookmarks.iter().any(|b| b.url == "https://example.net"));
+
+        db.record_download_full(
+            "dl-1",
+            "a.bin",
+            "https://example.org/f",
+            "a.bin",
+            "downloading",
+            100,
+            "application/octet-stream",
+            "https://example.org",
+        )
+        .unwrap();
+        db.record_download_full(
+            "dl-2",
+            "a (1).bin",
+            "https://example.org/f",
+            "a (1).bin",
+            "downloading",
+            200,
+            "application/octet-stream",
+            "https://example.org",
+        )
+        .unwrap();
+        db.update_download_progress("dl-1", 50, 100).unwrap();
+        db.update_download_by_id("dl-1", "completed", 100, "")
+            .unwrap();
+        let dls = db.get_downloads().unwrap();
+        assert_eq!(
+            dls.iter().find(|d| d.id == "dl-1").unwrap().status,
+            "completed"
+        );
+        assert_eq!(
+            dls.iter().find(|d| d.id == "dl-2").unwrap().status,
+            "downloading"
+        );
+        assert!(db.clear_completed_downloads().unwrap() >= 1);
+        assert!(db.delete_download("dl-2").unwrap());
+
+        db.add_custom_block_rule("ads.example.com").unwrap();
+        assert_eq!(
+            db.get_custom_block_rules().unwrap(),
+            vec!["ads.example.com"]
+        );
+        assert!(db.remove_custom_block_rule("ads.example.com").unwrap());
 
         let (crypto, _) = VaultCrypto::new_from_passphrase("test_master_passphrase", None).unwrap();
         db.save_secure_secret(
@@ -1368,8 +1795,7 @@ mod tests {
             .unwrap();
         assert_eq!(retrieved, Some(b"my_secret_password_123".to_vec()));
 
-        let cleared_count = db.clear_history_range(0).unwrap();
-        assert!(cleared_count >= 1);
+        db.clear_browsing_data(0, true, false).unwrap();
         let history_after = db.query_history("Nexora", 10).unwrap();
         assert!(history_after.is_empty());
 

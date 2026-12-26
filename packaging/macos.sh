@@ -18,6 +18,20 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>CFBundleIconFile</key><string>Nexora.icns</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>Web site URL</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>http</string>
+        <string>https</string>
+      </array>
+    </dict>
+  </array>
+  <key>NSCameraUsageDescription</key><string>Websites you allow can access your camera.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Websites you allow can access your microphone.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Websites you allow can access your location.</string>
 </dict>
 </plist>
 EOF

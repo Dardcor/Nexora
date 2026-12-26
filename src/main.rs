@@ -5,6 +5,7 @@ mod commands;
 mod desktop;
 mod downloads;
 mod favicon;
+mod file_dialog;
 mod landscape;
 #[cfg(target_os = "windows")]
 mod native_extensions;
@@ -24,6 +25,8 @@ use tao::{
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "windows")]
+    nexora::vault::storage::cleanup_stale_private_dirs();
     #[cfg(target_os = "windows")]
     window::set_app_user_model_id();
     let private = std::env::args().any(|arg| arg == "--incognito");
@@ -182,6 +185,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     WindowEvent::ScaleFactorChanged { new_inner_size, .. } => {
                         browser.resize(**new_inner_size)
                     }
+                    WindowEvent::ThemeChanged(theme) => browser.theme_changed(*theme),
                     WindowEvent::KeyboardInput { event: key, .. }
                         if key.state == ElementState::Pressed =>
                     {

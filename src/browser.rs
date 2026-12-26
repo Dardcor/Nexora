@@ -45,6 +45,8 @@ pub struct Browser {
     tabs: TabManager,
     views: HashMap<String, WebView>,
     histories: HashMap<String, PageHistory>,
+    #[cfg(target_os = "windows")]
+    nav_states: HashMap<String, (bool, bool)>,
     audio: HashMap<String, (bool, bool)>,
     #[cfg(target_os = "windows")]
     loading: HashMap<String, u64>,
@@ -53,6 +55,7 @@ pub struct Browser {
     clearing_view: Option<WebView>,
     proxy: EventLoopProxy<Action>,
     profile: String,
+    window_id: String,
     window_profile: Option<String>,
     private: bool,
     saves_session: bool,
@@ -62,12 +65,15 @@ pub struct Browser {
     layout: (u32, u32, u32),
     shown: Option<String>,
     fullscreen: bool,
+    html_fullscreen: bool,
     modifiers: ModifiersState,
     clipboard: Option<arboard::Clipboard>,
     next_repaint: Option<Instant>,
     suggestions: Option<mpsc::Sender<String>>,
     last_query: String,
     online_terms: Vec<String>,
+    #[cfg(target_os = "windows")]
+    pending_permissions: Vec<(String, String, nexora::security::PermissionKind)>,
     #[cfg(target_os = "windows")]
     idle: HashMap<String, Instant>,
     #[cfg(target_os = "windows")]
@@ -115,13 +121,22 @@ impl Browser {
         } else {
             Some(profile.clone())
         };
-        let restore = saves_session && app.db.get_setting("startup", "restore") == "restore";
-        let saved = if restore {
-            app.db.get_open_tabs(Some(&profile))?
+        let window_id = if saves_session {
+            "main".to_owned()
         } else {
-            Vec::new()
+            uuid::Uuid::new_v4().to_string()
         };
-        let mut tabs = TabManager::restore(&profile, saved);
+        let restore = saves_session && app.db.get_setting("startup", "restore") == "restore";
+        let (saved, saved_groups) = if restore {
+            (
+                app.db
+                    .get_open_tabs_for_window(Some(&profile), &window_id)?,
+                app.db.get_tab_groups().unwrap_or_default(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut tabs = TabManager::restore_with_groups(&profile, saved, saved_groups);
         let pages = desktop::startup_pages(&app.db, saves_session);
         if let Some(first) = pages.first() {
             let id = tabs.active_id().to_owned();
@@ -152,6 +167,8 @@ impl Browser {
             tabs,
             views: HashMap::new(),
             histories,
+            #[cfg(target_os = "windows")]
+            nav_states: HashMap::new(),
             audio: HashMap::new(),
             #[cfg(target_os = "windows")]
             loading: HashMap::new(),
@@ -160,6 +177,7 @@ impl Browser {
             clearing_view: None,
             proxy,
             profile,
+            window_id,
             window_profile,
             private,
             saves_session,
@@ -169,12 +187,15 @@ impl Browser {
             layout: (0, 0, 0),
             shown: None,
             fullscreen: false,
+            html_fullscreen: false,
             modifiers: ModifiersState::empty(),
             clipboard: arboard::Clipboard::new().ok(),
             next_repaint: None,
             suggestions,
             last_query: String::new(),
             online_terms: Vec::new(),
+            #[cfg(target_os = "windows")]
+            pending_permissions: Vec::new(),
             #[cfg(target_os = "windows")]
             idle: HashMap::new(),
             #[cfg(target_os = "windows")]
@@ -236,23 +257,32 @@ impl Browser {
     pub fn save(&mut self) {
         self.session_save_at = None;
         if self.saves_session {
-            if let Err(error) = self
-                .app
-                .db
-                .save_open_tabs(self.tabs.records(), &self.profile)
-            {
+            if let Err(error) = self.app.db.save_open_tabs_for_window(
+                self.tabs.records(),
+                &self.profile,
+                &self.window_id,
+            ) {
                 eprintln!("Could not save tab session: {error}");
             }
         }
     }
 
     pub fn close_webviews(&mut self) {
+        #[cfg(target_os = "windows")]
+        crate::native_windows::deny_all_permissions();
         self.views.clear();
         self.clearing_view = None;
         self.shown = None;
         #[cfg(target_os = "windows")]
         {
             self.extension_view = None;
+            self.pending_permissions.clear();
+        }
+    }
+
+    pub fn theme_changed(&mut self, _theme: tao::window::Theme) {
+        if self.app.db.get_setting("theme", "system") == "system" {
+            self.window.request_redraw();
         }
     }
 
@@ -335,10 +365,17 @@ impl Browser {
 
     pub fn draw(&mut self) -> Result<(), Box<dyn Error>> {
         let active = self.active();
-        let (back, forward) = self
+        let (mut back, mut forward) = self
             .histories
             .get(&active)
             .map_or((false, false), PageHistory::directions);
+        #[cfg(target_os = "windows")]
+        if self.url(&active).is_some_and(is_web_url) {
+            if let Some(&(wb, wf)) = self.nav_states.get(&active) {
+                back = back || wb;
+                forward = forward || wf;
+            }
+        }
         let mut height = 0.0;
         let mut actions = Vec::new();
         #[cfg(target_os = "windows")]
@@ -364,6 +401,9 @@ impl Browser {
                 reader,
                 online_terms: &self.online_terms,
                 online_query: &self.last_query,
+                active_downloads: self.downloads.values().sum(),
+                #[cfg(target_os = "windows")]
+                pending_permission: self.pending_permissions.first(),
                 #[cfg(target_os = "windows")]
                 extensions: &self.extensions,
                 #[cfg(target_os = "windows")]
@@ -386,7 +426,9 @@ impl Browser {
             }
         }
         let size = self.window.inner_size();
-        let toolbar = if self.fullscreen && self.url(&active).is_some_and(is_web_url) {
+        let toolbar = if (self.fullscreen || self.html_fullscreen)
+            && self.url(&active).is_some_and(is_web_url)
+        {
             0
         } else {
             (height * self.window.scale_factor() as f32).round() as u32
@@ -662,21 +704,26 @@ impl Browser {
             self.save();
             return true;
         }
-        if let Some(url) = self
-            .url(id)
-            .filter(|url| is_web_url(url))
-            .map(str::to_owned)
-        {
-            self.closed.push(url);
-            if self.closed.len() > 50 {
-                self.closed.remove(0);
+        if let Some(tab) = self.tabs.records().iter().find(|tab| tab.id == id).cloned() {
+            if is_web_url(&tab.url) {
+                if self.private {
+                    self.closed.push(tab.url);
+                    if self.closed.len() > 50 {
+                        self.closed.remove(0);
+                    }
+                } else {
+                    let _ = self.app.db.push_closed_tab(&tab);
+                }
             }
         }
         if self.tabs.close(id) {
             self.views.remove(id);
             self.histories.remove(id);
             #[cfg(target_os = "windows")]
-            self.loading.remove(id);
+            {
+                self.loading.remove(id);
+                self.nav_states.remove(id);
+            }
             self.audio.remove(id);
             self.downloads.remove(id);
             #[cfg(target_os = "windows")]
@@ -792,6 +839,14 @@ impl Browser {
                 self.app.db.get_setting("home_page", "nexora://home"),
             )),
             "print" => Some(Action::Print),
+            "save_page" => Some(Action::SavePage),
+            "view_source" => Some(Action::ViewSource),
+            "find" => {
+                self.ui.show_find();
+                None
+            }
+            "find_next" => Some(Action::FindStep(true)),
+            "find_previous" => Some(Action::FindStep(false)),
             #[cfg(target_os = "windows")]
             "reader_mode" => Some(Action::ToggleReader),
             "fullscreen" => Some(Action::ToggleFullscreen),
@@ -930,6 +985,58 @@ impl Browser {
                 }
                 self.save();
             }
+            Action::ReloadTab(id) => {
+                if id == self.active() {
+                    self.reload(false);
+                } else if let Some(view) = self.views.get(&id) {
+                    #[cfg(target_os = "windows")]
+                    crate::native_windows::reload(view);
+                    #[cfg(not(target_os = "windows"))]
+                    if let Ok(url) = view.url() {
+                        let _ = view.load_url(&url);
+                    }
+                }
+            }
+            Action::CreateTabGroup {
+                tab_id,
+                title,
+                color,
+            } => {
+                if let Some(group) = self.tabs.create_group(&tab_id, &title, &color) {
+                    if self.saves_session {
+                        let _ = self.app.db.save_tab_group(&group);
+                    }
+                    self.save();
+                }
+            }
+            Action::UpdateTabGroup { id, title, color } => {
+                if let Some(group) = self.tabs.update_group(&id, &title, &color) {
+                    if self.saves_session {
+                        let _ = self.app.db.save_tab_group(&group);
+                    }
+                    self.save();
+                }
+            }
+            Action::ToggleGroupCollapsed(id) => {
+                if let Some(group) = self.tabs.toggle_group_collapsed(&id) {
+                    if self.saves_session {
+                        let _ = self.app.db.save_tab_group(&group);
+                    }
+                }
+            }
+            Action::SetTabGroup { tab_id, group_id } => {
+                if self.tabs.set_tab_group(&tab_id, group_id.as_deref()) {
+                    self.save();
+                }
+            }
+            Action::DeleteTabGroup(id) => {
+                if self.tabs.delete_group(&id) {
+                    if self.saves_session {
+                        let _ = self.app.db.delete_tab_group(&id);
+                    }
+                    self.save();
+                }
+            }
             #[cfg(target_os = "windows")]
             Action::MuteTab { id, muted } => {
                 if let Some(view) = self.views.get(&id) {
@@ -969,8 +1076,12 @@ impl Browser {
                 }
             }
             Action::ReopenClosedTab => {
-                if let Some(url) = self.closed.pop() {
-                    self.new_tab(&url);
+                if self.private {
+                    if let Some(url) = self.closed.pop() {
+                        self.new_tab(&url);
+                    }
+                } else if let Ok(Some(item)) = self.app.db.pop_closed_tab() {
+                    self.new_tab(&item.url);
                 }
             }
             Action::NewWindow => {
@@ -1000,15 +1111,114 @@ impl Browser {
                 self.window
                     .set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
             }
+            #[cfg(target_os = "windows")]
+            Action::HtmlFullscreenChanged(active) => {
+                self.html_fullscreen = active;
+                self.window.set_fullscreen(
+                    (self.fullscreen || self.html_fullscreen)
+                        .then_some(Fullscreen::Borderless(None)),
+                );
+            }
             Action::Print => {
                 if let Some(view) = self.shown.as_ref().and_then(|id| self.views.get(id)) {
                     let _ = view.print();
+                }
+            }
+            Action::SavePage => {
+                let id = self.active();
+                if let Some(view) = self.views.get(&id) {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let title = self
+                            .tabs
+                            .records()
+                            .iter()
+                            .find(|t| t.id == id)
+                            .map_or("page", |t| t.title.as_str());
+                        let safe: String = title
+                            .chars()
+                            .map(|c| {
+                                if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .take(64)
+                            .collect();
+                        let name = format!(
+                            "{}.html",
+                            if safe.trim().is_empty() {
+                                "page"
+                            } else {
+                                safe.trim()
+                            }
+                        );
+                        let target = crate::downloads::unique_download(
+                            &crate::downloads::download_dir(&self.app.db),
+                            &name,
+                        );
+                        if crate::native_windows::save_page_to(view, target.clone()) {
+                            self.ui
+                                .notify(format!("Saving page to {}", target.display()));
+                        } else {
+                            self.ui.notify("Could not save this page.");
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = view.print();
+                }
+            }
+            Action::CopyUrl => {
+                let id = self.active();
+                if let Some(url) = self.url(&id).map(str::to_owned) {
+                    if let Some(clipboard) = self.clipboard.as_mut() {
+                        let _ = clipboard.set_text(url);
+                        self.ui.notify("Page URL copied to clipboard.");
+                    }
+                }
+            }
+            Action::ViewSource => {
+                if let Some(view) = self.shown.as_ref().and_then(|id| self.views.get(id)) {
+                    view.open_devtools();
                 }
             }
             Action::DevTools => {
                 if let Some(view) = self.shown.as_ref().and_then(|id| self.views.get(id)) {
                     view.open_devtools();
                 }
+            }
+            Action::FindInPage(query) => {
+                let id = self.active();
+                self.ui.set_find_query(query.clone());
+                #[cfg(target_os = "windows")]
+                if let Some(view) = self.views.get(&id) {
+                    crate::native_windows::find_in_page(view, &query, true);
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = id;
+            }
+            Action::FindStep(forward) => {
+                let query = self.ui.find_query().to_owned();
+                let id = self.active();
+                #[cfg(target_os = "windows")]
+                if !query.is_empty() {
+                    if let Some(view) = self.views.get(&id) {
+                        crate::native_windows::find_in_page(view, &query, forward);
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = (query, id, forward);
+            }
+            Action::FindClose => {
+                let id = self.active();
+                self.ui.hide_find();
+                #[cfg(target_os = "windows")]
+                if let Some(view) = self.views.get(&id) {
+                    crate::native_windows::find_in_page(view, "", true);
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = id;
             }
             #[cfg(target_os = "windows")]
             Action::ToggleReader => {
@@ -1115,6 +1325,42 @@ impl Browser {
                     self.ui.notify("Could not save the site setting.");
                 }
             }
+            Action::AddBlockRule(rule) => {
+                if let Some(normalized) = self.app.security.shield.add_blocked_domain(&rule) {
+                    if !self.private {
+                        let _ = self.app.db.add_custom_block_rule(&normalized);
+                    }
+                    self.ui.notify(format!("Added block rule: {normalized}"));
+                } else {
+                    self.ui
+                        .notify("Enter a valid domain or EasyList ||domain^ rule.");
+                }
+            }
+            Action::RemoveBlockRule(rule) => {
+                self.app.security.shield.remove_blocked_domain(&rule);
+                if !self.private {
+                    let _ = self.app.db.remove_custom_block_rule(&rule);
+                }
+            }
+            Action::ImportFilterList(path) => {
+                let result = (|| -> Result<usize, Box<dyn Error>> {
+                    let mut data = String::new();
+                    std::fs::File::open(path)?
+                        .take(5_000_000)
+                        .read_to_string(&mut data)?;
+                    let added = self.app.security.shield.import_filter_list(&data);
+                    if !self.private {
+                        for rule in &added {
+                            let _ = self.app.db.add_custom_block_rule(rule);
+                        }
+                    }
+                    Ok(added.len())
+                })();
+                self.ui.notify(match result {
+                    Ok(n) => format!("Imported {n} domain rules into Nexora Shield."),
+                    Err(_) => "Could not read filter list file.".into(),
+                });
+            }
             Action::SaveBookmark { url, title, folder } => {
                 if is_web_url(&url) && title.len() <= 4096 && folder.len() <= 1024 {
                     let name = if title.trim().is_empty() {
@@ -1122,7 +1368,14 @@ impl Browser {
                     } else {
                         &title
                     };
-                    if self.app.db.add_bookmark(&url, name, &folder).is_err() {
+                    let folder = if folder.trim().is_empty()
+                        || folder.eq_ignore_ascii_case(nexora::vault::BOOKMARKS_BAR_FOLDER)
+                    {
+                        nexora::vault::BOOKMARKS_BAR_FOLDER
+                    } else {
+                        folder.trim()
+                    };
+                    if self.app.db.add_bookmark(&url, name, folder).is_err() {
                         self.ui.notify("Could not save the bookmark.");
                     }
                 } else {
@@ -1132,8 +1385,17 @@ impl Browser {
             Action::RemoveBookmark(url) => {
                 let _ = self.app.db.remove_bookmark(&url);
             }
+            Action::RenameBookmarkFolder { old_name, new_name } => {
+                let _ = self.app.db.rename_bookmark_folder(&old_name, &new_name);
+            }
+            Action::DeleteBookmarkFolder(folder) => {
+                let _ = self.app.db.delete_bookmark_folder(&folder);
+            }
             Action::DeleteHistory(id) => {
                 let _ = self.app.db.delete_history_item(id);
+            }
+            Action::DeleteHistoryBatch(ids) => {
+                let _ = self.app.db.delete_history_urls(&ids);
             }
             Action::ClearData {
                 hours,
@@ -1172,6 +1434,15 @@ impl Browser {
             Action::OpenDownload(path) => {
                 crate::downloads::open_download(Path::new(&path), &self.app.db)
             }
+            Action::ShowDownloadInFolder(path) => {
+                crate::downloads::reveal_in_folder(Path::new(&path))
+            }
+            Action::DeleteDownload(id) => {
+                let _ = self.app.db.delete_download(&id);
+            }
+            Action::ClearCompletedDownloads => {
+                let _ = self.app.db.clear_completed_downloads();
+            }
             #[cfg(target_os = "windows")]
             Action::SaveCredential {
                 id,
@@ -1202,6 +1473,19 @@ impl Browser {
                 let _ = nexora::vault::credentials::delete(&self.app.db, &id);
             }
             #[cfg(target_os = "windows")]
+            Action::CopyCredentialPassword(id) => {
+                if !self.private {
+                    if let Ok(Some(cred)) = nexora::vault::windows_key::open_vault(&self.app.db)
+                        .and_then(|key| nexora::vault::credentials::get(&self.app.db, &key, &id))
+                    {
+                        if let Some(clipboard) = self.clipboard.as_mut() {
+                            let _ = clipboard.set_text(cred.password.as_str().to_owned());
+                            self.ui.notify("Password copied to clipboard.");
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "windows")]
             Action::SetPermission {
                 origin,
                 kind,
@@ -1229,9 +1513,24 @@ impl Browser {
                     .permissions
                     .reset(&self.app.db, &origin, kind);
             }
-            Action::AddProfile(name) => {
+            #[cfg(target_os = "windows")]
+            Action::AnswerPermission {
+                id,
+                allow,
+                remember,
+            } => {
+                self.pending_permissions.retain(|(pid, _, _)| pid != &id);
+                crate::native_windows::answer_permission_choice(
+                    &id,
+                    allow,
+                    remember,
+                    &self.app.security,
+                    &self.app.db,
+                );
+            }
+            Action::AddProfile { name, color } => {
                 if !self.private {
-                    if let Ok(profile) = self.app.db.add_profile(&name, "", "", "blue") {
+                    if let Ok(profile) = self.app.db.add_profile(&name, "", "", &color) {
                         return self.handle(Action::SwitchProfile(profile.id));
                     }
                 }
@@ -1241,22 +1540,30 @@ impl Browser {
                     self.save();
                     #[cfg(target_os = "windows")]
                     self.flush_blocks();
-                    if self.app.db.switch_profile(&id).is_ok() {
-                        if window::spawn_browser_process(None, Some(&id)) {
-                            return true;
-                        }
+                    if self.app.db.switch_profile(&id).is_ok()
+                        && !window::spawn_browser_process(None, Some(&id))
+                    {
                         let _ = self.app.db.switch_profile(&self.profile);
                         self.ui.notify("Could not open the profile.");
                     }
                 }
             }
-            Action::UpdateProfile(name) => {
+            Action::UpdateProfile { name, color } => {
                 if !self.private {
                     if let Ok(Some(p)) = self.app.db.get_active_profile() {
                         let _ = self
                             .app
                             .db
-                            .update_profile(&p.id, &name, &p.email, &p.badge, &p.color);
+                            .update_profile(&p.id, &name, &p.email, &p.badge, &color);
+                    }
+                }
+            }
+            Action::DeleteProfile(id) => {
+                if !self.private && id != self.profile {
+                    if self.app.db.delete_profile(&id).unwrap_or(false) {
+                        self.ui.notify("Profile deleted.");
+                    } else {
+                        self.ui.notify("Could not delete this profile.");
                     }
                 }
             }
@@ -1264,9 +1571,9 @@ impl Browser {
                 let result = (|| -> Result<usize, Box<dyn Error>> {
                     let mut data = String::new();
                     std::fs::File::open(path)?
-                        .take(750_001)
+                        .take(2_000_001)
                         .read_to_string(&mut data)?;
-                    desktop::import_bookmarks(&data, &self.app.db)
+                    desktop::import_bookmarks_auto(&data, &self.app.db)
                 })();
                 self.ui.notify(match result {
                     Ok(n) => format!("Imported {n} bookmarks."),
@@ -1279,6 +1586,52 @@ impl Browser {
                         Ok(path) => format!("Saved to {}", path.display()),
                         Err(_) => "Could not export bookmarks.".into(),
                     });
+            }
+            Action::ExportBookmarksHtml => {
+                self.ui
+                    .notify(match desktop::export_bookmarks_html(&self.app.db) {
+                        Ok(path) => format!("Saved HTML bookmarks to {}", path.display()),
+                        Err(_) => "Could not export HTML bookmarks.".into(),
+                    });
+            }
+            Action::PickBookmarkImport => {
+                if let Some(path) = crate::file_dialog::pick_file("Import bookmarks (JSON or HTML)")
+                {
+                    return self
+                        .handle(Action::ImportBookmarks(path.to_string_lossy().into_owned()));
+                }
+            }
+            Action::PickDownloadFolder => {
+                if let Some(path) = crate::file_dialog::pick_folder("Choose download folder") {
+                    return self.handle(Action::SetSetting(
+                        "download_directory".into(),
+                        path.to_string_lossy().into_owned(),
+                    ));
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Action::PickExtensionFolder => {
+                if let Some(path) =
+                    crate::file_dialog::pick_folder("Choose unpacked extension folder")
+                {
+                    self.ui
+                        .set_extension_path(path.to_string_lossy().into_owned());
+                }
+            }
+            Action::PickFilterList => {
+                if let Some(path) = crate::file_dialog::pick_file("Import filter list") {
+                    return self.handle(Action::ImportFilterList(
+                        path.to_string_lossy().into_owned(),
+                    ));
+                }
+            }
+            Action::PickNtpImage => {
+                if let Some(path) = crate::file_dialog::pick_file("Choose new tab PNG image") {
+                    return self.handle(Action::SetSetting(
+                        "custom_ntp_image".into(),
+                        path.to_string_lossy().into_owned(),
+                    ));
+                }
             }
             #[cfg(target_os = "windows")]
             Action::Shortcut { tab_id, action } => {
@@ -1308,9 +1661,16 @@ impl Browser {
             }
             Action::TabTitleChanged { tab_id, title } => {
                 if self.url(&tab_id).is_some_and(is_web_url) {
+                    let clean: String = title.chars().take(4096).collect();
+                    let tab_url = self.url(&tab_id).map(str::to_owned);
                     self.tabs.update(&tab_id, |t| {
-                        t.title = title.chars().take(4096).collect();
+                        t.title.clone_from(&clean);
                     });
+                    if !self.private {
+                        if let Some(url) = tab_url {
+                            let _ = self.app.db.update_history_title_for_url(&url, &clean);
+                        }
+                    }
                     self.schedule_session_save();
                 }
             }
@@ -1321,7 +1681,7 @@ impl Browser {
                 back,
                 forward,
             } => {
-                let _ = (back, forward);
+                self.nav_states.insert(tab_id.clone(), (back, forward));
                 self.update_web_url(&tab_id, &url);
             }
             #[cfg(target_os = "windows")]
@@ -1430,8 +1790,8 @@ impl Browser {
                 }
             }
             #[cfg(target_os = "windows")]
-            Action::PermissionRequest(id) => {
-                crate::native_windows::answer_permission(&id, &self.app.security, &self.app.db)
+            Action::PermissionRequest { id, origin, kind } => {
+                self.pending_permissions.push((id, origin, kind));
             }
             #[cfg(target_os = "windows")]
             Action::TabSuspended { tab_id, suspended } => {
@@ -1458,6 +1818,17 @@ impl Browser {
                 }
             }
             Action::OpenLink(url) => self.new_tab(&url),
+            Action::OpenLinkPrivate(url) => {
+                if is_web_url(&url)
+                    && !window::spawn_new_window_with_url(
+                        true,
+                        self.window_profile.as_deref(),
+                        &url,
+                    )
+                {
+                    self.ui.notify("Could not open a private window.");
+                }
+            }
         }
         false
     }

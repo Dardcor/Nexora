@@ -7,7 +7,8 @@ use std::sync::Arc;
 use tao::event_loop::EventLoopProxy;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
-    ClearBrowsingDataCompletedHandler, CoTaskMemPWSTR, FaviconChangedEventHandler,
+    ClearBrowsingDataCompletedHandler, CoTaskMemPWSTR,
+    ContainsFullScreenElementChangedEventHandler, FaviconChangedEventHandler,
     GetFaviconCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
@@ -30,12 +31,9 @@ use webview2_com::{
 use windows::{
     core::{w, Interface, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{BOOL, HWND},
+        Foundation::BOOL,
         System::Com::IStream,
         UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT},
-        UI::WindowsAndMessaging::{
-            MessageBoxW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNOCANCEL,
-        },
     },
 };
 use wry::{WebView, WebViewExtWindows};
@@ -147,6 +145,88 @@ pub fn hard_reload(view: &WebView) {
                 &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
             )
         };
+    }
+}
+
+pub fn find_in_page(view: &WebView, query: &str, forward: bool) {
+    if query.is_empty() {
+        let _ =
+            view.evaluate_script("window.getSelection && window.getSelection().removeAllRanges();");
+        return;
+    }
+    let encoded = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
+    let backward = if forward { "false" } else { "true" };
+    let script = format!(
+        "window.find && window.find({encoded}, false, {backward}, true, false, false, false);"
+    );
+    let _ = view.evaluate_script(&script);
+}
+
+pub fn save_page_to(view: &WebView, target: std::path::PathBuf) -> bool {
+    let Ok(core) = (unsafe { view.controller().CoreWebView2() }) else {
+        return false;
+    };
+    let next = core.clone();
+    let callback =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, data| {
+            let Some(node) = result
+                .ok()
+                .and_then(|_| serde_json::from_str::<serde_json::Value>(&data).ok())
+                .and_then(|v| v["root"]["nodeId"].as_u64())
+            else {
+                return Ok(());
+            };
+            let params: Vec<u16> = serde_json::json!({ "nodeId": node })
+                .to_string()
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let path = target.clone();
+            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                move |result, data| {
+                    if let Some(html) = result
+                        .ok()
+                        .and_then(|_| serde_json::from_str::<serde_json::Value>(&data).ok())
+                        .and_then(|v| v["outerHTML"].as_str().map(str::to_owned))
+                    {
+                        let _ = std::fs::write(&path, html);
+                    }
+                    Ok(())
+                },
+            ));
+            let _ = unsafe {
+                next.CallDevToolsProtocolMethod(
+                    w!("DOM.getOuterHTML"),
+                    PCWSTR::from_raw(params.as_ptr()),
+                    &handler,
+                )
+            };
+            Ok(())
+        }));
+    unsafe {
+        core.CallDevToolsProtocolMethod(w!("DOM.getDocument"), w!(r#"{"depth":0}"#), &callback)
+            .is_ok()
+    }
+}
+
+pub fn watch_fullscreen(view: &WebView, proxy: EventLoopProxy<BrowserAction>) {
+    let Ok(core) = (unsafe { view.controller().CoreWebView2() }) else {
+        return;
+    };
+    unsafe {
+        let _ = core.add_ContainsFullScreenElementChanged(
+            &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(core) = sender {
+                    let mut full = BOOL::default();
+                    if core.ContainsFullScreenElement(&mut full).is_ok() {
+                        let _ =
+                            proxy.send_event(BrowserAction::HtmlFullscreenChanged(full.as_bool()));
+                    }
+                }
+                Ok(())
+            })),
+            &mut Default::default(),
+        );
     }
 }
 
@@ -528,7 +608,6 @@ struct PendingPermission {
     kind: PermissionKind,
     args: ICoreWebView2PermissionRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
-    parent: HWND,
 }
 
 thread_local! {
@@ -554,6 +633,16 @@ fn take_permission(id: &str) -> Option<PendingPermission> {
     })
 }
 
+pub fn deny_all_permissions() {
+    let remaining = PENDING_PERMISSIONS.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+    for request in remaining {
+        unsafe {
+            let _ = request.args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+            let _ = request.deferral.Complete();
+        }
+    }
+}
+
 pub fn watch_permissions(
     view: &WebView,
     security: Arc<NexoraSecurityManager>,
@@ -562,8 +651,6 @@ pub fn watch_permissions(
 ) -> windows::core::Result<()> {
     let controller = view.controller();
     let core = unsafe { controller.CoreWebView2()? };
-    let mut parent = HWND::default();
-    unsafe { controller.ParentWindow(&mut parent)? };
     unsafe {
         core.add_PermissionRequested(
             &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
@@ -605,15 +692,18 @@ pub fn watch_permissions(
                 PENDING_PERMISSIONS.with(|pending| {
                     pending.borrow_mut().push(PendingPermission {
                         id: id.clone(),
-                        origin,
+                        origin: origin.clone(),
                         kind,
                         args: args.clone(),
                         deferral: deferral.clone(),
-                        parent,
                     });
                 });
                 if proxy
-                    .send_event(BrowserAction::PermissionRequest(id.clone()))
+                    .send_event(BrowserAction::PermissionRequest {
+                        id: id.clone(),
+                        origin,
+                        kind,
+                    })
                     .is_err()
                 {
                     take_permission(&id);
@@ -628,32 +718,22 @@ pub fn watch_permissions(
     Ok(())
 }
 
-pub fn answer_permission(id: &str, security: &NexoraSecurityManager, db: &NexoraDatabase) {
+pub fn answer_permission_choice(
+    id: &str,
+    allow: bool,
+    remember: bool,
+    security: &NexoraSecurityManager,
+    db: &NexoraDatabase,
+) {
     let Some(request) = take_permission(id) else {
         return;
     };
-    let message: Vec<u16> = format!(
-        "Allow {} to use {}?\n\nYes allows, No blocks, and Cancel denies this request.",
-        request.origin,
-        request.kind.label()
-    )
-    .encode_utf16()
-    .chain(Some(0))
-    .collect();
-    let result = unsafe {
-        MessageBoxW(
-            request.parent,
-            PCWSTR::from_raw(message.as_ptr()),
-            w!("Nexora site permission"),
-            MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
-        )
-    };
-    let state = if result == IDYES {
+    let state = if allow {
         PermissionState::Allow
     } else {
         PermissionState::Deny
     };
-    let saved = if result == IDYES || result == IDNO {
+    let saved = if remember {
         security
             .permissions
             .set(db, &request.origin, request.kind, state)
@@ -662,13 +742,11 @@ pub fn answer_permission(id: &str, security: &NexoraSecurityManager, db: &Nexora
         true
     };
     unsafe {
-        let _ = request
-            .args
-            .SetState(if state == PermissionState::Allow && saved {
-                COREWEBVIEW2_PERMISSION_STATE_ALLOW
-            } else {
-                COREWEBVIEW2_PERMISSION_STATE_DENY
-            });
+        let _ = request.args.SetState(if allow && saved {
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW
+        } else {
+            COREWEBVIEW2_PERMISSION_STATE_DENY
+        });
         let _ = request.deferral.Complete();
     }
 }

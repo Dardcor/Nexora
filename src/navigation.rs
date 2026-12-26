@@ -1,7 +1,7 @@
 use url::{Host, Url};
 
 pub fn internal_page(value: &str) -> bool {
-    (cfg!(target_os = "windows") && value == "nexora://passwords")
+    (cfg!(target_os = "windows") && matches!(value, "nexora://passwords" | "nexora://extensions"))
         || matches!(
             value,
             "nexora://home"
@@ -9,6 +9,8 @@ pub fn internal_page(value: &str) -> bool {
                 | "nexora://downloads"
                 | "nexora://history"
                 | "nexora://settings"
+                | "nexora://about"
+                | "nexora://shortcuts"
         )
 }
 

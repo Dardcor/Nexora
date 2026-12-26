@@ -13,12 +13,25 @@ pub fn decode(data: &str) -> Option<ColorImage> {
 }
 
 pub fn decode_png(bytes: &[u8]) -> Option<ColorImage> {
+    decode_bounded_png(bytes, 256, 256, 1_048_576)
+}
+
+pub fn decode_ntp_png(bytes: &[u8]) -> Option<ColorImage> {
+    decode_bounded_png(bytes, 3840, 2160, 36_000_000)
+}
+
+fn decode_bounded_png(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+    max_bytes: usize,
+) -> Option<ColorImage> {
     let mut decoder = Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_limits(Limits { bytes: 1_048_576 });
+    decoder.set_limits(Limits { bytes: max_bytes });
     decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
     let info = reader.info();
-    if info.width == 0 || info.height == 0 || info.width > 256 || info.height > 256 {
+    if info.width == 0 || info.height == 0 || info.width > max_width || info.height > max_height {
         return None;
     }
     let mut buffer = vec![0; reader.output_buffer_size()?];

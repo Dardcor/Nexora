@@ -28,6 +28,23 @@ pub enum BrowserAction {
         id: String,
         pinned: bool,
     },
+    ReloadTab(String),
+    CreateTabGroup {
+        tab_id: String,
+        title: String,
+        color: String,
+    },
+    UpdateTabGroup {
+        id: String,
+        title: String,
+        color: String,
+    },
+    ToggleGroupCollapsed(String),
+    SetTabGroup {
+        tab_id: String,
+        group_id: Option<String>,
+    },
+    DeleteTabGroup(String),
     #[cfg(target_os = "windows")]
     MuteTab {
         id: String,
@@ -61,8 +78,16 @@ pub enum BrowserAction {
     #[cfg(target_os = "windows")]
     DragWindow,
     ToggleFullscreen,
+    #[cfg(target_os = "windows")]
+    HtmlFullscreenChanged(bool),
     Print,
+    SavePage,
+    CopyUrl,
+    ViewSource,
     DevTools,
+    FindInPage(String),
+    FindStep(bool),
+    FindClose,
     #[cfg(target_os = "windows")]
     ToggleReader,
     #[cfg(target_os = "windows")]
@@ -79,13 +104,22 @@ pub enum BrowserAction {
         origin: String,
         enabled: bool,
     },
+    AddBlockRule(String),
+    RemoveBlockRule(String),
+    ImportFilterList(String),
     SaveBookmark {
         url: String,
         title: String,
         folder: String,
     },
     RemoveBookmark(String),
+    RenameBookmarkFolder {
+        old_name: String,
+        new_name: String,
+    },
+    DeleteBookmarkFolder(String),
     DeleteHistory(i64),
+    DeleteHistoryBatch(Vec<i64>),
     ClearData {
         hours: i64,
         history: bool,
@@ -93,6 +127,9 @@ pub enum BrowserAction {
         sites: bool,
     },
     OpenDownload(String),
+    ShowDownloadInFolder(String),
+    DeleteDownload(String),
+    ClearCompletedDownloads,
     #[cfg(target_os = "windows")]
     SaveCredential {
         id: Option<String>,
@@ -102,6 +139,8 @@ pub enum BrowserAction {
     },
     #[cfg(target_os = "windows")]
     DeleteCredential(String),
+    #[cfg(target_os = "windows")]
+    CopyCredentialPassword(String),
     #[cfg(target_os = "windows")]
     SetPermission {
         origin: Option<String>,
@@ -113,11 +152,31 @@ pub enum BrowserAction {
         origin: String,
         kind: nexora::security::PermissionKind,
     },
-    AddProfile(String),
+    #[cfg(target_os = "windows")]
+    AnswerPermission {
+        id: String,
+        allow: bool,
+        remember: bool,
+    },
+    AddProfile {
+        name: String,
+        color: String,
+    },
     SwitchProfile(String),
-    UpdateProfile(String),
+    UpdateProfile {
+        name: String,
+        color: String,
+    },
+    DeleteProfile(String),
     ImportBookmarks(String),
     ExportBookmarks,
+    ExportBookmarksHtml,
+    PickBookmarkImport,
+    PickDownloadFolder,
+    #[cfg(target_os = "windows")]
+    PickExtensionFolder,
+    PickFilterList,
+    PickNtpImage,
     #[cfg(target_os = "windows")]
     Shortcut {
         tab_id: String,
@@ -173,11 +232,16 @@ pub enum BrowserAction {
         active: bool,
     },
     #[cfg(target_os = "windows")]
-    PermissionRequest(String),
+    PermissionRequest {
+        id: String,
+        origin: String,
+        kind: nexora::security::PermissionKind,
+    },
     #[cfg(target_os = "windows")]
     TabSuspended {
         tab_id: String,
         suspended: bool,
     },
     OpenLink(String),
+    OpenLinkPrivate(String),
 }

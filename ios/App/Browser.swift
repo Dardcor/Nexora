@@ -55,6 +55,7 @@ final class BrowserTab: NSObject, ObservableObject, WKNavigationDelegate {
     private let dataStore: WKWebsiteDataStore
     var onVisit: ((BrowserTab) -> Void)?
     var onDownload: ((WKDownload) -> Void)?
+    var onOpenNewTab: ((URLRequest, Bool) -> Void)?
     @Published var address: String
     @Published var title: String
     @Published var loading = false
@@ -109,7 +110,9 @@ final class BrowserTab: NSObject, ObservableObject, WKNavigationDelegate {
         }
         if action.targetFrame == nil {
             decisionHandler(.cancel)
-            if action.navigationType == .linkActivated { webView.load(action.request) }
+            if action.navigationType == .linkActivated {
+                onOpenNewTab?(action.request, isPrivate)
+            }
             return
         }
         decisionHandler(.allow)
@@ -217,6 +220,14 @@ final class Browser: ObservableObject {
             _ = self.request(["op": "visit", "url": visited.address, "title": visited.title])
             self.save()
         }
+        tab.onOpenNewTab = { [weak self] request, privateMode in
+            guard let self, let url = request.url else { return }
+            let created = BrowserTab(store: privateMode ? self.ephemeral : self.regular, privateMode: privateMode)
+            self.observe(created)
+            self.tabs.append(created)
+            self.select(created)
+            created.load(url.absoluteString)
+        }
     }
 
     private func request(_ payload: [String: Any]) -> Reply? {
@@ -254,6 +265,7 @@ final class Browser: ObservableObject {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         tab.onVisit = nil
         tab.onDownload = nil
+        tab.onOpenNewTab = nil
         if tab.started { tab.web.stopLoading() }
         tabs.remove(at: index)
         if tab.isPrivate && !tabs.contains(where: { $0.isPrivate }) {

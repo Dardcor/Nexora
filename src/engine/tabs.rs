@@ -1,5 +1,5 @@
 use crate::navigation::{internal_page, is_web_url};
-use crate::vault::OpenTabRecord;
+use crate::vault::{OpenTabRecord, TabGroupRecord};
 use chrono::Utc;
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub struct TabManager {
     profile_id: String,
     tabs: Vec<OpenTabRecord>,
+    groups: Vec<TabGroupRecord>,
 }
 
 impl TabManager {
@@ -14,12 +15,22 @@ impl TabManager {
         let mut manager = Self {
             profile_id: profile_id.to_owned(),
             tabs: Vec::new(),
+            groups: Vec::new(),
         };
         manager.create("nexora://home", "Nexora Home", None);
         manager
     }
 
-    pub fn restore(profile_id: &str, mut tabs: Vec<OpenTabRecord>) -> Self {
+    pub fn restore(profile_id: &str, tabs: Vec<OpenTabRecord>) -> Self {
+        Self::restore_with_groups(profile_id, tabs, Vec::new())
+    }
+
+    pub fn restore_with_groups(
+        profile_id: &str,
+        mut tabs: Vec<OpenTabRecord>,
+        groups: Vec<TabGroupRecord>,
+    ) -> Self {
+        let valid_groups: HashSet<String> = groups.iter().map(|g| g.id.clone()).collect();
         let mut ids = HashSet::new();
         tabs.retain(|tab| {
             tab.profile_id == profile_id
@@ -39,10 +50,18 @@ impl TabManager {
         for (index, tab) in tabs.iter_mut().enumerate() {
             tab.is_active = tab.id == active_id;
             tab.tab_order = index as i32;
+            if tab
+                .group_id
+                .as_ref()
+                .is_some_and(|gid| !valid_groups.contains(gid))
+            {
+                tab.group_id = None;
+            }
         }
         Self {
             profile_id: profile_id.to_owned(),
             tabs,
+            groups,
         }
     }
 
@@ -50,11 +69,32 @@ impl TabManager {
         &self.tabs
     }
 
+    pub fn groups(&self) -> &[TabGroupRecord] {
+        &self.groups
+    }
+
+    pub fn group(&self, group_id: &str) -> Option<&TabGroupRecord> {
+        self.groups.iter().find(|g| g.id == group_id)
+    }
+
+    pub fn group_for_tab(&self, tab_id: &str) -> Option<&TabGroupRecord> {
+        let gid = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)?
+            .group_id
+            .as_deref()?;
+        self.group(gid)
+    }
+
     pub fn active_id(&self) -> &str {
         &self.tabs.iter().find(|tab| tab.is_active).unwrap().id
     }
 
     pub fn create(&mut self, url: &str, title: &str, after: Option<&str>) -> String {
+        let group_id = after
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .and_then(|tab| tab.group_id.clone());
         let id = Uuid::new_v4().to_string();
         let index = after
             .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
@@ -73,7 +113,7 @@ impl TabManager {
                 favicon: String::new(),
                 pinned: false,
                 tab_order: 0,
-                group_id: None,
+                group_id,
                 is_active: true,
                 created_at: Utc::now().timestamp_millis(),
             },
@@ -133,9 +173,71 @@ impl TabManager {
         }
         let mut tab = self.tabs.remove(index);
         tab.pinned = pinned;
+        if pinned {
+            tab.group_id = None;
+        }
         let boundary = self.tabs.iter().take_while(|tab| tab.pinned).count();
         self.tabs.insert(boundary, tab);
         self.renumber();
+        true
+    }
+
+    pub fn create_group(
+        &mut self,
+        tab_id: &str,
+        title: &str,
+        color: &str,
+    ) -> Option<TabGroupRecord> {
+        let tab = self.tabs.iter_mut().find(|t| t.id == tab_id && !t.pinned)?;
+        let group = TabGroupRecord {
+            id: format!("grp-{}", Uuid::new_v4()),
+            title: title.trim().chars().take(64).collect(),
+            color: color.to_owned(),
+            collapsed: false,
+            created_at: Utc::now().timestamp_millis(),
+        };
+        tab.group_id = Some(group.id.clone());
+        self.groups.push(group.clone());
+        Some(group)
+    }
+
+    pub fn update_group(&mut self, id: &str, title: &str, color: &str) -> Option<TabGroupRecord> {
+        let group = self.groups.iter_mut().find(|g| g.id == id)?;
+        group.title = title.trim().chars().take(64).collect();
+        group.color = color.to_owned();
+        Some(group.clone())
+    }
+
+    pub fn toggle_group_collapsed(&mut self, id: &str) -> Option<TabGroupRecord> {
+        let group = self.groups.iter_mut().find(|g| g.id == id)?;
+        group.collapsed = !group.collapsed;
+        Some(group.clone())
+    }
+
+    pub fn set_tab_group(&mut self, tab_id: &str, group_id: Option<&str>) -> bool {
+        if let Some(gid) = group_id {
+            if !self.groups.iter().any(|g| g.id == gid) {
+                return false;
+            }
+        }
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id && !t.pinned) else {
+            return false;
+        };
+        tab.group_id = group_id.map(str::to_owned);
+        true
+    }
+
+    pub fn delete_group(&mut self, id: &str) -> bool {
+        let before = self.groups.len();
+        self.groups.retain(|g| g.id != id);
+        if self.groups.len() == before {
+            return false;
+        }
+        for tab in &mut self.tabs {
+            if tab.group_id.as_deref() == Some(id) {
+                tab.group_id = None;
+            }
+        }
         true
     }
 
@@ -242,5 +344,26 @@ mod tests {
         assert_eq!(tabs.records()[0].id, third);
         assert_eq!(tabs.records()[1].id, second);
         assert_eq!(tabs.active_id(), third);
+    }
+
+    #[test]
+    fn tab_groups_create_collapse_update_and_delete_cleanly() {
+        let mut tabs = TabManager::new("profile");
+        let first = tabs.active_id().to_owned();
+        let second = tabs.create("https://example.org/", "Example", None);
+        let group = tabs.create_group(&second, "Work", "#4285f4").unwrap();
+        assert_eq!(tabs.group_for_tab(&second).unwrap().title, "Work");
+        let third = tabs.create("https://example.net/", "Next", Some(&second));
+        assert_eq!(tabs.group_for_tab(&third).unwrap().id, group.id);
+        let toggled = tabs.toggle_group_collapsed(&group.id).unwrap();
+        assert!(toggled.collapsed);
+        let renamed = tabs.update_group(&group.id, "Research", "#34a853").unwrap();
+        assert_eq!(renamed.title, "Research");
+        assert!(tabs.set_tab_group(&first, Some(&group.id)));
+        assert!(tabs.set_pinned(&first, true));
+        assert!(tabs.group_for_tab(&first).is_none());
+        assert!(tabs.delete_group(&group.id));
+        assert!(tabs.groups().is_empty());
+        assert!(tabs.group_for_tab(&second).is_none());
     }
 }

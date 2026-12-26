@@ -8,17 +8,6 @@ pub struct NexoraApp {
 }
 
 impl NexoraApp {
-    pub fn new_with_mode(incognito: bool) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_with_data_dir(incognito, None)
-    }
-
-    pub fn new_with_data_dir(
-        incognito: bool,
-        data_dir: Option<std::path::PathBuf>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_for_profile(incognito, data_dir, None)
-    }
-
     pub fn new_for_profile(
         incognito: bool,
         data_dir: Option<std::path::PathBuf>,
@@ -43,6 +32,11 @@ impl NexoraApp {
                 security.shield.set_site_enabled(&origin, false);
             }
         }
+        if let Ok(rules) = db.get_custom_block_rules() {
+            for rule in rules {
+                security.shield.add_blocked_domain(&rule);
+            }
+        }
         Ok(Self {
             security: Arc::new(security),
             db: Arc::new(db),
@@ -56,7 +50,7 @@ mod tests {
 
     #[test]
     fn requesting_navigation_does_not_create_a_visit() {
-        let app = NexoraApp::new_with_mode(true).unwrap();
+        let app = NexoraApp::new_for_profile(true, None, None).unwrap();
         let url = "https://example.org/pending";
         assert_eq!(
             app.security.inspect_and_filter_url(url).as_deref(),
@@ -80,7 +74,7 @@ mod tests {
                 .unwrap();
         }
         {
-            let private = NexoraApp::new_with_data_dir(true, Some(dir.clone())).unwrap();
+            let private = NexoraApp::new_for_profile(true, Some(dir.clone()), None).unwrap();
             assert_eq!(private.db.get_setting("search_engine", "google"), "brave");
             assert_eq!(private.db.get_setting("accent", "blue"), "teal");
             assert!(!private.security.shield.site_enabled("https://example.org/"));

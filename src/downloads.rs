@@ -6,9 +6,7 @@ pub fn download_dir(db: &NexoraDatabase) -> PathBuf {
     if configured.is_absolute() && configured.is_dir() {
         return configured;
     }
-    directories::UserDirs::new()
-        .and_then(|u| u.download_dir().map(Path::to_path_buf))
-        .unwrap_or_else(std::env::temp_dir)
+    nexora::vault::storage::default_downloads_dir()
 }
 
 pub fn unique_download(directory: &Path, name: &str) -> PathBuf {
@@ -44,6 +42,36 @@ pub fn open_download(path: &Path, db: &NexoraDatabase) {
         return;
     }
     open_in_os(path);
+}
+
+pub fn reveal_in_folder(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        if path.exists() {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        } else if let Some(parent) = path.parent() {
+            open_in_os(parent);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if path.exists() {
+            let _ = std::process::Command::new("open")
+                .args(["-R"])
+                .arg(path)
+                .spawn();
+        } else if let Some(parent) = path.parent() {
+            open_in_os(parent);
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            open_in_os(parent);
+        }
+    }
 }
 
 pub fn open_in_os(path: &Path) {
