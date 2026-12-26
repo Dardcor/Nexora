@@ -365,17 +365,23 @@ impl Browser {
 
     pub fn draw(&mut self) -> Result<(), Box<dyn Error>> {
         let active = self.active();
-        let (mut back, mut forward) = self
+        let directions = self
             .histories
             .get(&active)
             .map_or((false, false), PageHistory::directions);
         #[cfg(target_os = "windows")]
-        if self.url(&active).is_some_and(is_web_url) {
-            if let Some(&(wb, wf)) = self.nav_states.get(&active) {
-                back = back || wb;
-                forward = forward || wf;
+        let (back, forward) = {
+            let (mut back, mut forward) = directions;
+            if self.url(&active).is_some_and(is_web_url) {
+                if let Some(&(wb, wf)) = self.nav_states.get(&active) {
+                    back = back || wb;
+                    forward = forward || wf;
+                }
             }
-        }
+            (back, forward)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (back, forward) = directions;
         let mut height = 0.0;
         let mut actions = Vec::new();
         #[cfg(target_os = "windows")]

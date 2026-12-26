@@ -1,9 +1,11 @@
 use nexora::{navigation::is_web_url, vault::NexoraDatabase};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "windows")]
+use std::path::Path;
 use std::{
     error::Error,
     io::Read,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{mpsc, Arc},
     time::Duration,
 };

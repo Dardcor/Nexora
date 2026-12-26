@@ -1,4 +1,6 @@
-use directories::{ProjectDirs, UserDirs};
+#[cfg(not(target_os = "macos"))]
+use directories::ProjectDirs;
+use directories::UserDirs;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +23,7 @@ pub fn portable_root() -> Option<PathBuf> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn project_dirs() -> Option<ProjectDirs> {
     ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_NAME)
 }
@@ -56,7 +59,7 @@ pub fn data_dir(custom_dir: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::err
     }
     #[cfg(target_os = "macos")]
     {
-        return resolve_macos_data_dir();
+        resolve_macos_data_dir()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -80,7 +83,7 @@ pub fn cache_dir(custom_data_dir: Option<&Path>) -> Result<PathBuf, Box<dyn std:
             .ok_or("Cannot determine user cache directory")?
             .cache_dir()
             .to_path_buf();
-        return Ok(base.join(MACOS_BUNDLE_ID));
+        Ok(base.join(MACOS_BUNDLE_ID))
     }
     #[cfg(not(target_os = "macos"))]
     {
