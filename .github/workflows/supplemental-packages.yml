@@ -53,6 +53,14 @@ jobs:
           ref: ${{ inputs.tag }}
           path: source
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check Rust source comments
+        working-directory: source
+        run: |
+          rustc --edition=2021 --test tools/check_rust_comments.rs -o "$RUNNER_TEMP/check-rust-comments-tests"
+          "$RUNNER_TEMP/check-rust-comments-tests"
+          rustc --edition=2021 tools/check_rust_comments.rs -o "$RUNNER_TEMP/check-rust-comments"
+          "$RUNNER_TEMP/check-rust-comments" src android/native/src ios/native/src tools build.rs
       - name: Verify published release and source version
         id: source
         run: |

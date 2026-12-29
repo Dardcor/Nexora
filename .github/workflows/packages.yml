@@ -11,6 +11,18 @@ permissions:
   contents: read
 
 jobs:
+  source-policy:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check Rust source comments
+        run: |
+          rustc --edition=2021 --test tools/check_rust_comments.rs -o "$RUNNER_TEMP/check-rust-comments-tests"
+          "$RUNNER_TEMP/check-rust-comments-tests"
+          rustc --edition=2021 tools/check_rust_comments.rs -o "$RUNNER_TEMP/check-rust-comments"
+          "$RUNNER_TEMP/check-rust-comments" src android/native/src ios/native/src tools build.rs
+
   desktop:
     strategy:
       fail-fast: false
