@@ -107,10 +107,12 @@ pub fn create(
     let finish_id = id.to_owned();
     let finish_proxy = proxy.clone();
     let active_downloads: Arc<
-        parking_lot::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
+        parking_lot::Mutex<std::collections::HashMap<std::path::PathBuf, (String, String)>>,
     > = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
     let finish_downloads = Arc::clone(&active_downloads);
-    let source_url_for_dl = url.to_owned();
+    let current_url = Arc::new(parking_lot::Mutex::new(url.to_owned()));
+    let navigation_url = Arc::clone(&current_url);
+    let download_source_url = Arc::clone(&current_url);
     let nav_security = Arc::clone(&security);
     let view = WebViewBuilder::new_with_web_context(context)
         .with_bounds(bounds)
@@ -143,6 +145,7 @@ pub fn create(
                     return false;
                 }
             }
+            *navigation_url.lock() = url.clone();
             let _ = nav_proxy.send_event(BrowserAction::TabNavigated {
                 tab_id: nav_id.clone(),
                 url,
@@ -175,10 +178,11 @@ pub fn create(
                 name,
             );
             let dl_id = uuid::Uuid::new_v4().to_string();
+            let source_page = download_source_url.lock().clone();
             *path = target.clone();
             active_downloads
                 .lock()
-                .insert(target.clone(), dl_id.clone());
+                .insert(target.clone(), (dl_id.clone(), source_page.clone()));
             let _ = download_db.record_download_full(
                 &dl_id,
                 &target.file_name().unwrap_or_default().to_string_lossy(),
@@ -187,7 +191,7 @@ pub fn create(
                 "downloading",
                 0,
                 "",
-                &source_url_for_dl,
+                &source_page,
             );
             let _ = download_proxy.send_event(BrowserAction::DownloadActivity {
                 tab_id: download_id.clone(),
@@ -200,7 +204,17 @@ pub fn create(
                 let size = std::fs::metadata(&path).map_or(0, |m| m.len() as i64);
                 let status = if success { "completed" } else { "failed" };
                 let err = if success { "" } else { "Download interrupted" };
-                if let Some(dl_id) = finish_downloads.lock().remove(&path) {
+                if let Some((dl_id, source_page)) = finish_downloads.lock().remove(&path) {
+                    #[cfg(target_os = "windows")]
+                    let err = if success
+                        && crate::downloads::mark_of_the_web(&path, &url, &source_page).is_err()
+                    {
+                        "Windows could not mark the download origin."
+                    } else {
+                        err
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = source_page;
                     let _ = finish_db.update_download_by_id(&dl_id, status, size, err);
                 } else {
                     let _ = finish_db.update_download_status(&path.to_string_lossy(), status, size);

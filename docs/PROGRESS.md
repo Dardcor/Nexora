@@ -46,7 +46,7 @@ Implemented in the working tree:
 - Added a 200 ms SQLite settings cache and invalidation on writes and profile switches. Cache keys include profile identity to avoid cross-profile value reuse.
 - Escaped SQL `LIKE` metacharacters in history and omnibox searches.
 - Added an exclusive Windows file handle for each active private WebView directory. Stale cleanup skips a directory while another process holds that handle.
-- Added an extra confirmation before opening downloads with executable or script extensions. Download completion itself does not launch files.
+- Added an extra confirmation before opening downloads with executable or script extensions. Successful Windows downloads receive a Zone.Identifier stream with the internet zone and only the validated origins, excluding paths, query tokens, and fragments; a stream-write failure appears on the download record. Download completion itself does not launch files.
 - Separated top-level navigation filtering from third-party resource filtering. Navigating to a known tracker host is blocked unless its site exception is disabled; generic path patterns are not used to block direct user navigation.
 - Added a Rust token-aware comment scanner with tests for URLs, raw strings, character literals, lifetimes, attributes, and shebangs, and wired it into package and supplemental release workflows.
 - Added focused tests for literal search matching, settings cache mutations/profile switches, display-value labels, and executable download extensions. Added a Windows-only lock test.
@@ -54,9 +54,9 @@ Implemented in the working tree:
 Validation:
 
 - `cargo fmt --check`: passed after formatting.
-- `cargo test --locked`: passed, 59 tests, 0 failures after the navigation-filter regression was added.
+- `cargo test --locked`: passed, 61 Windows tests, 0 failures after the navigation-filter and Mark of the Web regressions were added.
 - `cargo clippy --all-targets --locked -- -D warnings`: passed.
-- `cargo build --locked --release`: passed; the first clean release build took 8m 40s and the latest incremental build took 19.35s.
+- `cargo build --locked --release`: passed; the first clean release build took 8m 40s and the latest incremental build took 26.89s.
 - The token-aware comment scanner passed 3 tests and scanned `src`, `android/native/src`, `ios/native/src`, `tools`, and `build.rs` without finding Rust comments.
 - `target/release/nexora.exe --smoke-test` with the main menu open: passed. Captured [`smoke-1280x672-menu.png`](smoke-1280x672-menu.png) at 1280×672, matching the logical dimensions recorded for the Chrome baseline. It shows the menu floating above the new tab page without pushing the page down.
 - The smoke screenshot contains the new tab page rather than a live WebView page. Popup positioning over third-party web content, multi-DPI behavior, IME, and multimonitor behavior remain unverified.

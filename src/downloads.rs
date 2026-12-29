@@ -1,5 +1,6 @@
 use nexora::vault::NexoraDatabase;
 use std::path::{Path, PathBuf};
+use url::Url;
 
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
     "app", "appx", "bat", "cmd", "command", "com", "cpl", "deb", "desktop", "dll", "dmg", "exe",
@@ -15,6 +16,40 @@ pub fn is_potentially_executable(path: &Path) -> bool {
                 .iter()
                 .any(|candidate| extension.eq_ignore_ascii_case(candidate))
         })
+}
+
+pub fn zone_identifier_contents(download_url: &str, source_page: &str) -> String {
+    let mut contents = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
+    if let Some(origin) = web_origin(download_url, true) {
+        contents.push_str(&format!("HostUrl={origin}\r\n"));
+    }
+    if let Some(origin) = web_origin(source_page, false) {
+        contents.push_str(&format!("ReferrerUrl={origin}\r\n"));
+    }
+    contents
+}
+
+fn web_origin(value: &str, allow_blob: bool) -> Option<String> {
+    let url = Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https") && !(allow_blob && url.scheme() == "blob") {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    (origin != "null").then_some(origin)
+}
+
+#[cfg(target_os = "windows")]
+pub fn mark_of_the_web(path: &Path, download_url: &str, source_page: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut stream_path = path.as_os_str().to_owned();
+    stream_path.push(":Zone.Identifier");
+    let mut stream = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(stream_path)?;
+    stream.write_all(zone_identifier_contents(download_url, source_page).as_bytes())
 }
 
 pub fn download_dir(db: &NexoraDatabase) -> PathBuf {
@@ -119,5 +154,46 @@ mod tests {
         for path in ["photo.png", "document.pdf", "archive.zip"] {
             assert!(!is_potentially_executable(Path::new(path)));
         }
+    }
+
+    #[test]
+    fn zone_identifier_records_internet_origin_without_line_injection() {
+        let contents = super::zone_identifier_contents(
+            "https://files.example/download.exe",
+            "https://example.org/downloads",
+        );
+        assert_eq!(
+            contents,
+            "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://files.example\r\nReferrerUrl=https://example.org\r\n"
+        );
+        let injected = super::zone_identifier_contents(
+            "https://files.example/download.exe?token=secret%0D%0AZoneId%3D0",
+            "https://example.org/",
+        );
+        assert!(injected.contains("ZoneId=3\r\n"));
+        assert!(!injected.lines().any(|line| line == "ZoneId=0"));
+        assert!(!injected.contains("secret"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn mark_of_the_web_writes_a_windows_zone_stream() {
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("download.exe");
+        std::fs::write(&path, b"payload").unwrap();
+        super::mark_of_the_web(
+            &path,
+            "https://files.example/download.exe",
+            "https://example.org/downloads",
+        )
+        .unwrap();
+        let mut stream_path = path.as_os_str().to_owned();
+        stream_path.push(":Zone.Identifier");
+        let contents = std::fs::read_to_string(stream_path).unwrap();
+        assert!(contents.contains("ZoneId=3\r\n"));
+        assert!(contents.contains("HostUrl=https://files.example\r\n"));
+        assert!(contents.contains("ReferrerUrl=https://example.org\r\n"));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
