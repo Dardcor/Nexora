@@ -6,12 +6,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "windows")]
+use parking_lot::Mutex;
+#[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
+use std::{
+    collections::HashMap,
+    fs::{File, OpenOptions},
+    sync::OnceLock,
+};
 
 pub const APP_QUALIFIER: &str = "com";
 pub const APP_ORGANIZATION: &str = "Dardcor";
 pub const APP_NAME: &str = "Nexora";
 pub const MACOS_BUNDLE_ID: &str = "com.dardcor.nexora";
+
+#[cfg(target_os = "windows")]
+static PRIVATE_WEBVIEW_LOCKS: OnceLock<Mutex<HashMap<PathBuf, File>>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn private_webview_locks() -> &'static Mutex<HashMap<PathBuf, File>> {
+    PRIVATE_WEBVIEW_LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub fn portable_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -151,11 +167,19 @@ pub fn private_webview_root() -> PathBuf {
 pub fn private_webview_data_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let path = private_webview_root().join(format!("private-{}", uuid::Uuid::new_v4()));
     ensure_private_dir(&path)?;
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(path.join(".active"))?;
+    private_webview_locks().lock().insert(path.clone(), lock);
     Ok(path)
 }
 
 #[cfg(target_os = "windows")]
 pub fn cleanup_private_webview_data_dir(path: &Path) -> bool {
+    drop(private_webview_locks().lock().remove(path));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match fs::remove_dir_all(path) {
@@ -193,7 +217,23 @@ pub fn cleanup_stale_private_dirs() {
             .and_then(|meta| meta.modified())
             .is_ok_and(|modified| modified < cutoff);
         if is_old {
-            let _ = fs::remove_dir_all(path);
+            let lock_path = path.join(".active");
+            use std::os::windows::fs::OpenOptionsExt;
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(lock_path)
+            {
+                Ok(lock) => {
+                    drop(lock);
+                    let _ = fs::remove_dir_all(path);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = fs::remove_dir_all(path);
+                }
+                Err(_) => {}
+            }
         }
     }
 }
@@ -223,5 +263,23 @@ mod tests {
     fn default_downloads_dir_returns_existing_or_home_path() {
         let path = default_downloads_dir();
         assert!(!path.as_os_str().is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn private_webview_directory_keeps_an_exclusive_lock_until_cleanup() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let path = private_webview_data_dir().unwrap();
+        let blocked = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path.join(".active"))
+            .is_err();
+        let cleaned = cleanup_private_webview_data_dir(&path);
+        assert!(blocked);
+        assert!(cleaned);
+        assert!(!path.exists());
     }
 }

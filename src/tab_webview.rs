@@ -128,7 +128,7 @@ pub fn create(
             if url == "about:blank" {
                 return true;
             }
-            if !is_web_url(&url) || nav_security.shield.should_block_for_site(&url, &url) {
+            if !is_web_url(&url) || nav_security.shield.should_block_top_level_navigation(&url) {
                 return false;
             }
             let https_only = nav_db.get_setting("https_only", "true") == "true";

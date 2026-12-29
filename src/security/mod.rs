@@ -29,7 +29,7 @@ impl NexoraSecurityManager {
 
     pub fn inspect_and_filter_url(&self, raw_url: &str) -> Option<String> {
         let cleaned = PrivacyHeaders::strip_tracking_params(raw_url);
-        if self.shield.should_block_for_site(&cleaned, &cleaned) {
+        if self.shield.should_block_top_level_navigation(&cleaned) {
             None
         } else {
             Some(cleaned)

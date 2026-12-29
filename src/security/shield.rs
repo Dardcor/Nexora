@@ -116,22 +116,28 @@ impl NexoraShield {
         blocked
     }
 
+    fn host_is_blocked(&self, host: &str) -> bool {
+        let custom = self.custom_domains.read();
+        let mut domain = host;
+        loop {
+            if self.blocked_domains.contains(domain) || custom.contains(domain) {
+                return true;
+            }
+            let Some((_, remaining)) = domain.split_once('.') else {
+                return false;
+            };
+            domain = remaining;
+        }
+    }
+
     pub fn could_block(&self, url_str: &str) -> bool {
         if !self.is_enabled() {
             return false;
         }
         if let Ok(url) = Url::parse(url_str) {
             if let Some(host) = url.host_str() {
-                let custom = self.custom_domains.read();
-                let mut domain = host;
-                loop {
-                    if self.blocked_domains.contains(domain) || custom.contains(domain) {
-                        return true;
-                    }
-                    let Some((_, remaining)) = domain.split_once('.') else {
-                        break;
-                    };
-                    domain = remaining;
+                if self.host_is_blocked(host) {
+                    return true;
                 }
             }
 
@@ -281,6 +287,24 @@ impl NexoraShield {
         !same_host && self.should_block(url)
     }
 
+    pub fn should_block_top_level_navigation(&self, url: &str) -> bool {
+        if !self.is_enabled() || !self.site_enabled(url) {
+            return false;
+        }
+        let Some(host) = Url::parse(url)
+            .ok()
+            .filter(|parsed| matches!(parsed.scheme(), "http" | "https"))
+            .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        else {
+            return false;
+        };
+        if self.host_is_blocked(&host) {
+            self.blocked_count.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
     pub fn get_statistics(&self) -> usize {
         self.blocked_count.load(Ordering::Relaxed)
     }
@@ -334,6 +358,15 @@ mod tests {
             "https://notexample.org/analytics.js",
             "https://example.org/login"
         ));
+    }
+
+    #[test]
+    fn top_level_navigation_blocks_known_tracker_hosts_but_not_path_patterns() {
+        let shield = NexoraShield::new();
+        assert!(shield.should_block_top_level_navigation("https://doubleclick.net/"));
+        assert!(!shield.should_block_top_level_navigation("https://example.org/analytics.js"));
+        assert!(shield.set_site_enabled("https://doubleclick.net/", false));
+        assert!(!shield.should_block_top_level_navigation("https://doubleclick.net/"));
     }
 
     #[test]

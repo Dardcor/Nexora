@@ -1,12 +1,14 @@
 use chrono::Utc;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rusqlite::{
     params, Connection, OptionalExtension, Result as SqlResult, Row, Transaction,
     TransactionBehavior,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::crypto::VaultCrypto;
@@ -116,12 +118,33 @@ struct Session {
 
 pub struct NexoraDatabase {
     session: Mutex<Session>,
+    settings_cache: RwLock<SettingsCache>,
     pub db_path: PathBuf,
 }
 
+type SettingsCache = HashMap<(String, String), (Option<String>, Instant)>;
+
 const SCHEMA_VERSION: i64 = 2;
 
+fn escape_like(query: &str) -> String {
+    let mut escaped = String::with_capacity(query.len());
+    for character in query.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
 impl NexoraDatabase {
+    fn cache_setting(&self, profile_id: &str, key: &str, value: Option<String>) {
+        self.settings_cache.write().insert(
+            (profile_id.to_owned(), key.to_owned()),
+            (value, Instant::now()),
+        );
+    }
+
     fn data_directory(custom_dir: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::error::Error>> {
         storage::data_dir(custom_dir)
     }
@@ -220,6 +243,7 @@ impl NexoraDatabase {
         tx.commit()?;
         Ok(Self {
             session: Mutex::new(Session { conn, profile_id }),
+            settings_cache: RwLock::new(HashMap::new()),
             db_path,
         })
     }
@@ -501,13 +525,13 @@ impl NexoraDatabase {
         let db = self.session.lock();
         let mut stmt = db.conn.prepare(
             "SELECT id, url, title, visit_time, visit_count, space_id
-             FROM recent_history WHERE profile_id = ?1 AND (url LIKE ?2 OR title LIKE ?2)
+             FROM recent_history WHERE profile_id = ?1 AND (url LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\')
              ORDER BY visit_time DESC, id DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(
             params![
                 db.profile_id,
-                format!("%{}%", search_term.trim()),
+                format!("%{}%", escape_like(search_term.trim())),
                 i64::try_from(limit).unwrap_or(i64::MAX)
             ],
             |row| {
@@ -885,46 +909,72 @@ impl NexoraDatabase {
         let db = self.session.lock();
         let mut stmt = db.conn.prepare(
             "WITH saved AS (
-                SELECT url, title FROM bookmarks WHERE profile_id = ?1 AND (url LIKE ?2 OR title LIKE ?2)
+                SELECT url, title FROM bookmarks WHERE profile_id = ?1 AND (url LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\')
                 ORDER BY created_at DESC LIMIT 3
             ), visited AS (
                 SELECT url, title FROM recent_history
-                WHERE profile_id = ?1 AND (url LIKE ?2 OR title LIKE ?2)
+                WHERE profile_id = ?1 AND (url LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\')
                 AND url NOT IN (SELECT url FROM saved)
                 ORDER BY visit_count DESC, visit_time DESC LIMIT 4
             )
             SELECT url, title, 'bookmark' FROM saved UNION ALL SELECT url, title, 'history' FROM visited",
         )?;
-        let rows = stmt.query_map(params![db.profile_id, format!("%{clean}%")], |row| {
-            Ok(OmniboxMatch {
-                url: row.get(0)?,
-                title: row.get(1)?,
-                match_type: row.get(2)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![db.profile_id, format!("%{}%", escape_like(clean))],
+            |row| {
+                Ok(OmniboxMatch {
+                    url: row.get(0)?,
+                    title: row.get(1)?,
+                    match_type: row.get(2)?,
+                })
+            },
+        )?;
         rows.collect()
     }
 
     pub fn get_setting(&self, key: &str, default_val: &str) -> String {
-        let db = self.session.lock();
-        db.conn
-            .query_row(
-                "SELECT value FROM settings WHERE profile_id = ?1 AND key = ?2",
-                params![db.profile_id, key],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| default_val.to_string())
+        let profile_id = self.session.lock().profile_id.clone();
+        if let Some((value, cached_at)) = self
+            .settings_cache
+            .read()
+            .get(&(profile_id, key.to_owned()))
+        {
+            if cached_at.elapsed() < Duration::from_millis(200) {
+                return value.clone().unwrap_or_else(|| default_val.to_owned());
+            }
+        }
+        let (profile_id, value) = {
+            let db = self.session.lock();
+            let profile_id = db.profile_id.clone();
+            let value = db
+                .conn
+                .query_row(
+                    "SELECT value FROM settings WHERE profile_id = ?1 AND key = ?2",
+                    params![db.profile_id, key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap_or_default();
+            (profile_id, value)
+        };
+        self.cache_setting(&profile_id, key, value.clone());
+        value.unwrap_or_else(|| default_val.to_owned())
     }
 
     pub fn get_optional_setting(&self, key: &str) -> SqlResult<Option<String>> {
         let db = self.session.lock();
-        db.conn
+        let profile_id = db.profile_id.clone();
+        let value = db
+            .conn
             .query_row(
                 "SELECT value FROM settings WHERE profile_id = ?1 AND key = ?2",
                 params![db.profile_id, key],
                 |row| row.get(0),
             )
-            .optional()
+            .optional()?;
+        drop(db);
+        self.cache_setting(&profile_id, key, value.clone());
+        Ok(value)
     }
 
     pub fn get_or_insert_setting(&self, key: &str, value: &str) -> SqlResult<String> {
@@ -938,12 +988,14 @@ impl NexoraDatabase {
              ON CONFLICT(profile_id, key) DO NOTHING",
             params![profile, key, value],
         )?;
-        let stored = tx.query_row(
+        let stored: String = tx.query_row(
             "SELECT value FROM settings WHERE profile_id = ?1 AND key = ?2",
             params![profile, key],
             |row| row.get(0),
         )?;
         tx.commit()?;
+        drop(db);
+        self.cache_setting(&profile, key, Some(stored.clone()));
         Ok(stored)
     }
 
@@ -967,11 +1019,14 @@ impl NexoraDatabase {
 
     pub fn set_setting(&self, key: &str, value: &str) -> SqlResult<()> {
         let db = self.session.lock();
+        let profile_id = db.profile_id.clone();
         db.conn.execute(
             "INSERT INTO settings (profile_id, key, value) VALUES (?1, ?2, ?3)
              ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value",
             params![db.profile_id, key, value],
         )?;
+        drop(db);
+        self.cache_setting(&profile_id, key, Some(value.to_owned()));
         Ok(())
     }
 
@@ -988,10 +1043,13 @@ impl NexoraDatabase {
 
     pub fn remove_setting(&self, key: &str) -> SqlResult<()> {
         let db = self.session.lock();
+        let profile_id = db.profile_id.clone();
         db.conn.execute(
             "DELETE FROM settings WHERE profile_id = ?1 AND key = ?2",
             params![db.profile_id, key],
         )?;
+        drop(db);
+        self.cache_setting(&profile_id, key, None);
         Ok(())
     }
 
@@ -1104,6 +1162,8 @@ impl NexoraDatabase {
                     row.get(0)
                 })?;
         db.profile_id = profile;
+        drop(db);
+        self.settings_cache.write().clear();
         Ok(())
     }
 
@@ -1118,6 +1178,8 @@ impl NexoraDatabase {
         }
         tx.commit()?;
         db.profile_id = id.to_owned();
+        drop(db);
+        self.settings_cache.write().clear();
         Ok(())
     }
 
@@ -1464,6 +1526,36 @@ mod tests {
         }
         std::fs::remove_file(dir.join("nexora.db")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cached_settings_follow_profile_changes_and_mutations() {
+        let db = NexoraDatabase::init_in_memory().unwrap();
+        let original = db.get_active_profile().unwrap().unwrap().id;
+        let other = db.add_profile("Other", "", "", "blue").unwrap().id;
+        db.set_setting("theme", "dark").unwrap();
+        assert_eq!(db.get_setting("theme", "system"), "dark");
+        db.select_session_profile(&other).unwrap();
+        assert_eq!(db.get_setting("theme", "system"), "system");
+        db.set_setting("theme", "light").unwrap();
+        assert_eq!(db.get_setting("theme", "system"), "light");
+        db.select_session_profile(&original).unwrap();
+        assert_eq!(db.get_setting("theme", "system"), "dark");
+        db.remove_setting("theme").unwrap();
+        assert_eq!(db.get_setting("theme", "system"), "system");
+    }
+
+    #[test]
+    fn history_and_omnibox_search_treat_like_metacharacters_literally() {
+        let db = NexoraDatabase::init_in_memory().unwrap();
+        db.record_visit("https://example.org/100%_ready", "100%_ready", "default")
+            .unwrap();
+        db.record_visit("https://example.org/100xready", "100xready", "default")
+            .unwrap();
+        assert_eq!(db.query_history("%", 10).unwrap().len(), 1);
+        assert_eq!(db.query_history("_", 10).unwrap().len(), 1);
+        assert_eq!(db.get_omnibox_suggestions("%").unwrap().len(), 1);
+        assert_eq!(db.get_omnibox_suggestions("_").unwrap().len(), 1);
     }
 
     #[test]
