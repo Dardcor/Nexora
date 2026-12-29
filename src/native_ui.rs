@@ -1375,7 +1375,7 @@ impl NativeUi {
             let bounds = ctx.content_rect();
             let find_width = (bounds.width() - 12.0).clamp(1.0, 440.0);
             let left = (bounds.right() - find_width - 6.0).max(bounds.left() + 6.0);
-            let top = bottom + 6.0 + if view.pending_permission.is_some() { 48.0 } else { 0.0 };
+            let top = bottom + 6.0 + view.pending_permission_space();
             egui::Area::new(egui::Id::unique("find_prompt"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(left, top))

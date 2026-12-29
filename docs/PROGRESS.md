@@ -60,12 +60,19 @@ Validation:
 - The token-aware comment scanner passed 3 tests and scanned `src`, `android/native/src`, `ios/native/src`, `tools`, and `build.rs` without finding Rust comments.
 - `target/release/nexora.exe --smoke-test` with the main menu open: passed. Captured [`smoke-1280x672-menu.png`](smoke-1280x672-menu.png) at 1280×672, matching the logical dimensions recorded for the Chrome baseline. It shows the menu floating above the new tab page without pushing the page down.
 - The smoke screenshot contains the new tab page rather than a live WebView page. Popup positioning over third-party web content, multi-DPI behavior, IME, and multimonitor behavior remain unverified.
+- GitHub Actions run 36 exposed one non-Windows code path that still read the Windows-only permission field. Replaced that read with the cross-platform `pending_permission_space` method. Local Windows validation now passes; the next CI run must confirm Linux and both macOS targets.
 
 Open work in Stage 1:
 
 - Reproduce and fix new-window/OAuth opener behavior without weakening popup controls.
 - Review dangerous download opening, pause/resume/cancel lifecycle, origin markers, and warning behavior.
 - Implement or narrow any further changes only with evidence and a focused regression check.
+
+## Release platform audit
+
+The published `v0.1.0` release currently has five assets: Windows x64 EXE, Debian x64 package, Intel and Apple Silicon DMGs, and an Android APK for ARM64 and x86_64. The repository has a separate supplemental workflow that can add Windows ARM64 and setup installers, Debian ARM64, Fedora x64 and ARM64 RPMs, a universal macOS DMG, a four-ABI Android APK, and an unsigned iOS development IPA. Those assets are not present in the published release yet.
+
+The unsigned iOS IPA is not a public install package. An installable iOS/iPadOS build needs Apple signing and provisioning; ad hoc distribution is restricted to registered devices, while broad distribution uses App Store Connect or TestFlight. The release matrix is documented in [`RELEASE_PLATFORMS.md`](RELEASE_PLATFORMS.md).
 
 ## Later stages
 

@@ -57,7 +57,7 @@ SmartScreen dapat diaktifkan di Settings. Pemeriksaan reputasi daring dapat meng
 
 ## Rilis
 
-Workflow [packages.yml](.github/workflows/packages.yml) membangun paket utama. [supplemental-packages.yml](.github/workflows/supplemental-packages.yml) menambahkan paket arsitektur dan format lain pada rilis yang sudah ada. Signing Android dan notarization macOS memerlukan kredensial pemilik yang dikonfigurasi di GitHub.
+Workflow [packages.yml](.github/workflows/packages.yml) membangun paket utama. [supplemental-packages.yml](.github/workflows/supplemental-packages.yml) menambahkan paket arsitektur dan format lain pada rilis yang sudah ada. Peta paket yang sudah terbit, paket tambahan, dan batas dukungan ada di [RELEASE_PLATFORMS.md](docs/RELEASE_PLATFORMS.md). Signing Android, distribusi iOS, dan notarization macOS memerlukan kredensial Apple atau Android pemilik yang dikonfigurasi di GitHub.
 
 Paket Windows dan Linux tersedia menurut arsitektur yang dibangun CI. IPA iOS tanpa tanda tangan memerlukan provisioning Apple sebelum pemasangan. Build simulator digunakan untuk pengujian CI dan tidak dipublikasikan sebagai installer.
 

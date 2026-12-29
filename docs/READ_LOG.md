@@ -124,3 +124,14 @@ The source review found no Rust, Java, Swift, C header, XML, Python, or shell li
 - Existing binary baseline: `target/release/nexora.exe --smoke-test` exited successfully and wrote [`baseline-desktop-smoke.png`](baseline-desktop-smoke.png). This binary predates this audit and is not proof that current source builds.
 - Chrome reference: installed Chrome `159.0.8154.113`; a blank `about:blank` tab was viewed at 1280×672 logical pixels. Its screenshot is not stored in the repository. The Nexora smoke image is 1940×1104, so pixel-for-pixel comparison is not claimed.
 - No test suite was run during Stage 0.
+
+## Follow-up review on 2026-12-29
+
+| Path | Lines | Read range | Purpose and review notes |
+|---|---:|---|---|
+| `README.md` | 70 | 1–70 | Re-read the release and platform section; added a link to the release platform matrix. |
+| `docs/PROGRESS.md` | 79 | 1–79 | Recorded the Linux/macOS CI regression, current published asset gap, and iOS signing boundary. |
+| `docs/RELEASE_PLATFORMS.md` | 45 | 1–45 | New observed-release inventory, supplemental package matrix, and platform support boundary. |
+| `src/native_ui.rs` | 4462 | 206–220, 1360–1390 | Replaced an unguarded Windows-only permission field read with the existing cfg-aware layout helper. |
+
+The GitHub Releases API for `v0.1.0` returned five install assets. The supplemental package workflow defines additional Windows, Linux, macOS, Android, and development-only iOS outputs, but they are not attached to the published release. The iOS limitation is supported by Apple's distribution documentation: registered-device IPA distribution requires signing and provisioning, while general beta/public distribution uses TestFlight or App Store Connect.
