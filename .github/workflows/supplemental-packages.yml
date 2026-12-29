@@ -238,10 +238,13 @@ jobs:
           "$zipalign" -f -P 16 -v 4 output/nexora-android-universal.apk "$RUNNER_TEMP/nexora-android-universal-aligned.apk"
           "$signer" sign --ks "$ANDROID_KEYSTORE_PATH" --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD --out output/nexora-android-universal-aligned.apk "$RUNNER_TEMP/nexora-android-universal-aligned.apk"
           mv output/nexora-android-universal-aligned.apk output/nexora-android-universal.apk
-          original_cert="$("$signer" verify --print-certs "$original/nexora-android.apk" | grep 'Signer #1 certificate SHA-256 digest:')"
-          new_cert="$("$signer" verify --print-certs output/nexora-android-universal.apk | grep 'Signer #1 certificate SHA-256 digest:')"
-          if [ "$original_cert" != "$new_cert" ]; then
-            printf 'Original signer: %s\nUniversal signer: %s\n' "$original_cert" "$new_cert" >&2
+          original_output="$("$signer" verify --print-certs "$original/nexora-android.apk" 2>&1)"
+          new_output="$("$signer" verify --print-certs output/nexora-android-universal.apk 2>&1)"
+          original_cert="$(printf '%s\n' "$original_output" | grep -F 'Signer #1 certificate SHA-256 digest:' || true)"
+          new_cert="$(printf '%s\n' "$new_output" | grep -F 'Signer #1 certificate SHA-256 digest:' || true)"
+          if [ -z "$original_cert" ] || [ -z "$new_cert" ] || [ "$original_cert" != "$new_cert" ]; then
+            printf 'Original signer: %s\nUniversal signer: %s\n' "${original_cert:-fingerprint unavailable}" "${new_cert:-fingerprint unavailable}" >&2
+            printf '%s\n' "$original_output" "$new_output" | grep -E 'Signer #1 certificate .* digest:' >&2 || true
             exit 1
           fi
           "$zipalign" -c -P 16 -v 4 output/nexora-android-universal.apk
