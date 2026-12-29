@@ -96,10 +96,12 @@ pub fn cache_dir(custom_data_dir: Option<&Path>) -> Result<PathBuf, Box<dyn std:
 
 pub fn profile_sites_dir(db_path: &Path, profile_id: &str) -> Option<PathBuf> {
     let dir = db_path.parent()?;
-    Some(
-        dir.join("sites")
-            .join(format!("{:x}", Sha256::digest(profile_id.as_bytes()))),
-    )
+    let digest = Sha256::digest(profile_id.as_bytes());
+    let digest = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Some(dir.join("sites").join(digest))
 }
 
 pub fn default_downloads_dir() -> PathBuf {

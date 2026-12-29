@@ -34,10 +34,12 @@ pub fn suggestion_worker(
 ) -> mpsc::Sender<String> {
     let (sender, receiver) = mpsc::channel::<String>();
     std::thread::spawn(move || {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(4))
-            .redirects(0)
-            .build();
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(4)))
+                .max_redirects(0)
+                .build(),
+        );
         while let Ok(mut query) = receiver.recv() {
             while let Ok(next) = receiver.recv_timeout(Duration::from_millis(280)) {
                 query = next;
@@ -58,7 +60,7 @@ pub fn suggestion_worker(
                 continue;
             };
             let Ok((original, terms)) = serde_json::from_reader::<_, (String, Vec<String>)>(
-                response.into_reader().take(32768),
+                response.into_parts().1.into_reader().take(32768),
             ) else {
                 continue;
             };

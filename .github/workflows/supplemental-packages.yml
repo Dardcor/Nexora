@@ -24,11 +24,11 @@ on:
       macos_runner:
         description: macOS runner for packaging and the native iOS simulator build
         required: true
-        default: macos-15
+        default: macos-26
         type: choice
         options:
-          - macos-15
-          - macos-15-intel
+          - macos-26
+          - macos-26-intel
 
 permissions:
   contents: read
@@ -41,14 +41,14 @@ env:
 
 jobs:
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     outputs:
       sha: ${{ steps.source.outputs.sha }}
       version: ${{ steps.source.outputs.version }}
     steps:
       - name: Validate release tag
         run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
           path: source
@@ -105,7 +105,7 @@ jobs:
     if: inputs.reuse_run_id == ''
     runs-on: windows-11-vs2026-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
@@ -119,7 +119,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory output | Out-Null
           Copy-Item target/aarch64-pc-windows-msvc/release/nexora.exe output/nexora-windows-arm64.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-arm64
           path: output/nexora-windows-arm64.exe
@@ -128,9 +128,9 @@ jobs:
   linux-arm:
     needs: prepare
     if: inputs.reuse_run_id == ''
-    runs-on: ubuntu-22.04-arm
+    runs-on: ubuntu-26.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
@@ -153,7 +153,7 @@ jobs:
           printf 'Package: nexora\nVersion: %s\nArchitecture: arm64\nMaintainer: Nexora project\nDepends: libgtk-3-0, libwebkit2gtk-4.1-0\nDescription: Nexora browser\n' "$VERSION" > pkg/DEBIAN/control
           dpkg-deb --root-owner-group --build pkg output/nexora-linux-arm64.deb
           dpkg-deb --info output/nexora-linux-arm64.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-arm64
           path: output/nexora-linux-arm64.deb
@@ -162,10 +162,10 @@ jobs:
   android:
     needs: prepare
     if: inputs.reuse_run_id == ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           path: source
@@ -173,23 +173,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
+          java-version: '27'
+      - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.13'
+          gradle-version: '9.9.4'
       - name: Install Android SDK and NDK
         run: |
           sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
           test -x "$sdkmanager"
           yes | "$sdkmanager" --licenses > /dev/null || true
-          "$sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+          "$sdkmanager" 'platforms;android-36' 'build-tools;37.0.0' 'ndk;30.0.16248370'
       - name: Build all Android ABIs
         working-directory: source/android/native
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
           cargo install --locked --version 4.1.2 cargo-ndk
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 -P 26 -o ../app/src/main/jniLibs build --locked --release
       - name: Verify original version and build universal APK
@@ -207,7 +207,7 @@ jobs:
           mkdir -p "$original" output
           gh release download "$RELEASE_TAG" --pattern nexora-android.apk --dir "$original"
           python3 packaging/verify-release-assets.py --release "$RELEASE_TAG" "$original" nexora-android.apk
-          aapt="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          aapt="$ANDROID_HOME/build-tools/37.0.0/aapt"
           code="$("$aapt" dump badging "$original/nexora-android.apk" | sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)"
           [[ "$code" =~ ^[0-9]+$ ]]
           export NEXORA_VERSION_CODE="$code"
@@ -218,12 +218,12 @@ jobs:
           cp android/app/build.gradle source/android/app/build.gradle
           gradle -p source/android --no-daemon -PuniversalAbis :app:assembleRelease
           cp source/android/app/build/outputs/apk/release/app-release.apk output/nexora-android-universal.apk
-          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          signer="$ANDROID_HOME/build-tools/37.0.0/apksigner"
           original_cert="$("$signer" verify --print-certs "$original/nexora-android.apk" | grep 'Signer #1 certificate SHA-256 digest:')"
           new_cert="$("$signer" verify --print-certs output/nexora-android-universal.apk | grep 'Signer #1 certificate SHA-256 digest:')"
           test "$original_cert" = "$new_cert"
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 output/nexora-android-universal.apk
-      - uses: actions/upload-artifact@v4
+          "$ANDROID_HOME/build-tools/37.0.0/zipalign" -c -P 16 4 output/nexora-android-universal.apk
+      - uses: actions/upload-artifact@v7
         with:
           name: android-universal
           path: output/nexora-android-universal.apk
@@ -236,8 +236,8 @@ jobs:
     env:
       NEXORA_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: windows-arm64
           path: dist
@@ -267,7 +267,7 @@ jobs:
           & $compiler.FullName /DARM64 packaging/windows.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item dist/nexora-windows-x64-setup.exe,dist/nexora-windows-arm64-setup.exe | Out-Null
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-installers
           path: dist/nexora-*-setup.exe
@@ -280,12 +280,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64, runner: ubuntu-22.04 }
-          - { arch: arm64, runner: ubuntu-22.04-arm }
+          - { arch: x64, runner: ubuntu-26.04 }
+          - { arch: arm64, runner: ubuntu-26.04-arm }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         if: matrix.arch == 'arm64'
         with:
           name: linux-arm64
@@ -312,7 +312,7 @@ jobs:
             if ldd /usr/bin/nexora | grep -q "not found"; then exit 1; fi
           '
           cp "rpm-work/nexora-linux-fedora-$ARCH.rpm" output/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rpm-${{ matrix.arch }}
           path: output/*.rpm
@@ -323,8 +323,8 @@ jobs:
     if: inputs.apple_run_id == ''
     runs-on: ${{ inputs.macos_runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           path: source
@@ -348,7 +348,7 @@ jobs:
           codesign --verify --strict "$work/image/Nexora.app"
           ln -s /Applications "$work/image/Applications"
           hdiutil create -volname Nexora -srcfolder "$work/image" -ov -format UDZO output/nexora-macos-universal.dmg
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-universal
           path: output/nexora-macos-universal.dmg
@@ -367,7 +367,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/Payload" "$GITHUB_WORKSPACE/output"
           ditto build-device/Build/Products/Release-iphoneos/Nexora.app "$RUNNER_TEMP/Payload/Nexora.app"
           ditto -c -k --keepParent "$RUNNER_TEMP/Payload" "$GITHUB_WORKSPACE/output/nexora-ios-unsigned-development.ipa"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ios-development
           path: output/nexora-ios-unsigned-development.ipa
@@ -376,12 +376,12 @@ jobs:
   publish:
     needs: [prepare, windows-arm, windows-installers, linux-arm, rpm, android, macos-universal]
     if: always() && needs.prepare.result == 'success' && (inputs.apple_run_id != '' || needs.macos-universal.result == 'success') && (inputs.reuse_run_id != '' || (needs.windows-arm.result == 'success' && needs.windows-installers.result == 'success' && needs.linux-arm.result == 'success' && needs.rpm.result == 'success' && needs.android.result == 'success'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       actions: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: inputs.apple_run_id == ''
         with:
           path: dist

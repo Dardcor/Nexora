@@ -5,7 +5,6 @@ fn win_dialog(folder: bool, title: &str) -> Option<PathBuf> {
     use windows::{
         core::PCWSTR,
         Win32::{
-            Foundation::HWND,
             System::Com::{
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -30,7 +29,7 @@ fn win_dialog(folder: bool, title: &str) -> Option<PathBuf> {
             dialog.SetOptions(options)?;
             let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
             dialog.SetTitle(PCWSTR::from_raw(title_w.as_ptr()))?;
-            if dialog.Show(HWND::default()).is_err() {
+            if dialog.Show(None).is_err() {
                 return Ok(None);
             }
             let item = dialog.GetResult()?;

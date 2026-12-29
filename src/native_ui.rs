@@ -194,6 +194,7 @@ pub struct BrowserView<'a> {
     pub system_dark: bool,
     pub audio: &'a std::collections::HashMap<String, (bool, bool)>,
     pub reader: Option<&'a nexora::engine::nano_reader::ReaderArticle>,
+    pub source: Option<&'a (String, String)>,
     pub online_terms: &'a [String],
     pub online_query: &'a str,
     pub active_downloads: usize,
@@ -414,7 +415,7 @@ impl NativeUi {
             Color32::from_rgb(255, 255, 255)
         };
         visuals.hyperlink_color = accent;
-        visuals.window_rounding = 10.0.into();
+        visuals.window_corner_radius = 10.0.into();
         let toolbar = visuals.window_fill;
         let field = visuals.extreme_bg_color;
         let strip = visuals.panel_fill;
@@ -437,7 +438,7 @@ impl NativeUi {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.close_panel();
         }
-        let width = ctx.screen_rect().width();
+        let width = ctx.content_rect().width();
         let mut bottom = 0.0;
         if self.home_logo.is_none()
             && view
@@ -449,14 +450,15 @@ impl NativeUi {
             self.home_logo = crate::favicon::decode_png(include_bytes!("../assets/icon-256.png"))
                 .map(|image| ctx.load_texture("nexora-logo", image, egui::TextureOptions::LINEAR));
         }
-        let tabs_panel = egui::TopBottomPanel::top("tabs")
+        let (bottom, actions) = ctx.root_ui(|ui| {
+        let tabs_panel = egui::Panel::top("tabs")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(strip)
-                    .inner_margin(egui::Margin::symmetric(6.0, 0.0)),
+                    .inner_margin(egui::Margin::symmetric(6, 0)),
             )
-            .exact_height(38.0)
-            .show(ctx, |ui| {
+            .exact_size(38.0)
+            .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.horizontal_centered(|ui| {
                     #[cfg(target_os = "windows")]
@@ -493,7 +495,7 @@ impl NativeUi {
                         .auto_shrink([true, true])
                         .id_salt("tabs_scroll");
                     let previous_space = ctx.data_mut(|data| {
-                        let key = egui::Id::new("previous_tab_space");
+                        let key = egui::Id::unique("previous_tab_space");
                         let old = data.get_temp::<f32>(key);
                         data.insert_temp(key, space);
                         old
@@ -614,11 +616,11 @@ impl NativeUi {
                                 if tab.is_active || hovered {
                                     painter.rect_filled(
                                         rect,
-                                        egui::Rounding {
-                                            nw: 10.0,
-                                            ne: 10.0,
-                                            sw: 0.0,
-                                            se: 0.0,
+                                        egui::CornerRadius {
+                                            nw: 10,
+                                            ne: 10,
+                                            sw: 0,
+                                            se: 0,
                                         },
                                         if tab.is_active {
                                             ui.visuals().window_fill
@@ -789,7 +791,7 @@ impl NativeUi {
                                     );
                                     close.widget_info(|| {
                                         egui::WidgetInfo::labeled(
-                                            egui::WidgetType::Button,
+                                            egui::Role::Button,
                                             true,
                                             "Close tab",
                                         )
@@ -874,14 +876,14 @@ impl NativeUi {
                 actions.push(Action::MoveTab { id, index });
             }
         }
-        let address_panel = egui::TopBottomPanel::top("address")
+        let address_panel = egui::Panel::top("address")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(toolbar)
-                    .inner_margin(egui::Margin::symmetric(6.0, 0.0)),
+                    .inner_margin(egui::Margin::symmetric(6, 0)),
             )
-            .exact_height(46.0)
-            .show(ctx, |ui| {
+            .exact_size(46.0)
+            .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.horizontal_centered(|ui| {
                     ui.add_space(3.0);
@@ -1036,7 +1038,7 @@ impl NativeUi {
                             input,
                             egui::TextEdit::singleline(&mut self.address)
                                 .id_salt("omnibox")
-                                .frame(false)
+                                .frame(egui::Frame::NONE)
                                 .font(egui::FontId::proportional(14.0))
                                 .desired_width(input.width())
                                 .hint_text("Search or type a URL")
@@ -1054,6 +1056,7 @@ impl NativeUi {
                                         accent
                                     },
                                 ),
+                                egui::StrokeKind::Inside,
                             );
                         }
                         if address_changed && !self.address_focus {
@@ -1239,7 +1242,7 @@ impl NativeUi {
                         ui.painter().line_segment(
                             [
                                 egui::pos2(0.0, r.bottom() - 1.0),
-                                egui::pos2(ctx.screen_rect().width() * 0.65, r.bottom() - 1.0),
+                                egui::pos2(ctx.content_rect().width() * 0.65, r.bottom() - 1.0),
                             ],
                             Stroke::new(2.0_f32, accent),
                         );
@@ -1248,9 +1251,9 @@ impl NativeUi {
             });
         bottom = f32::max(bottom, address_panel.response.rect.bottom());
         if view.db.get_setting("show_bookmarks_bar", "false") == "true" {
-            let bar = egui::TopBottomPanel::top("bookmark_bar")
-                .exact_height(30.0)
-                .show(ctx, |ui| {
+            let bar = egui::Panel::top("bookmark_bar")
+                .exact_size(30.0)
+                .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         let items = view.db.get_bookmarks_bar().unwrap_or_default();
                         if items.is_empty() {
@@ -1289,9 +1292,9 @@ impl NativeUi {
         }
         #[cfg(target_os = "windows")]
         if let Some((perm_id, origin, kind)) = view.pending_permission {
-            let bar = egui::TopBottomPanel::top("permission_bar")
-                .exact_height(36.0)
-                .show(ctx, |ui| {
+            let bar = egui::Panel::top("permission_bar")
+                .exact_size(36.0)
+                .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.strong(format!("{origin} asks to use {}", kind.label()));
                         if ui.button("Allow").clicked() {
@@ -1320,9 +1323,9 @@ impl NativeUi {
             bottom = f32::max(bottom, bar.response.rect.bottom());
         }
         if self.find_open {
-            let bar = egui::TopBottomPanel::top("find_bar")
-                .exact_height(36.0)
-                .show(ctx, |ui| {
+            let bar = egui::Panel::top("find_bar")
+                .exact_size(36.0)
+                .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.label("Find:");
                         let edit = ui.add(
@@ -1364,10 +1367,10 @@ impl NativeUi {
                 Some(Panel::Downloads) => 360.0,
                 _ => 320.0,
             };
-            let height = (ctx.screen_rect().height() - bottom - 12.0).clamp(60.0, limit);
-            let panel = egui::TopBottomPanel::top("controls")
-                .exact_height(height)
-                .show(ctx, |ui| {
+            let height = (ctx.content_rect().height() - bottom - 12.0).clamp(60.0, limit);
+            let panel = egui::Panel::top("controls")
+                .exact_size(height)
+                .show(ui, |ui| {
                     let bounds = ui.max_rect().shrink(6.0);
                     let panel_width = self.panel_width().min(bounds.width());
                     let right = self.panel_aligns_right();
@@ -1386,7 +1389,7 @@ impl NativeUi {
                 });
             bottom = f32::max(bottom, panel.response.rect.bottom());
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             if active.url == "nexora://home" && view.reader.is_none() && !view.private {
                 let custom_path = view.db.get_setting("custom_ntp_image", "");
                 if !custom_path.is_empty() && custom_path != self.custom_ntp_loaded {
@@ -1439,7 +1442,18 @@ impl NativeUi {
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(35));
                 ui.visuals_mut().override_text_color = Some(Color32::WHITE);
             }
-            if let Some(article) = view.reader {
+            if let Some((origin, source)) = view.source {
+                egui::ScrollArea::both().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add_space(18.0);
+                    ui.heading("Rendered page source");
+                    ui.weak(origin);
+                    ui.separator();
+                    ui.add(
+                        egui::Label::new(RichText::new(source).monospace()).selectable(true),
+                    );
+                });
+            } else if let Some(article) = view.reader {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.set_max_width(760.0);
                     ui.add_space(20.0);
@@ -1462,7 +1476,7 @@ impl NativeUi {
             }
         });
         if floating_panel && self.panel.is_some() {
-            let bounds = ctx.screen_rect();
+            let bounds = ctx.content_rect();
             let panel_width = self.panel_width().min((width - 12.0).max(1.0));
             let left = if self.panel_aligns_right() {
                 bounds.right() - panel_width - 6.0
@@ -1471,7 +1485,7 @@ impl NativeUi {
             };
             let left = left.min((bounds.right() - panel_width - 6.0).max(bounds.left()));
             let available_height = (bounds.bottom() - bottom - 12.0).max(24.0);
-            egui::Area::new(egui::Id::new((
+            egui::Area::new(egui::Id::unique((
                 "internal_popup",
                 self.panel.as_ref().map(std::mem::discriminant),
             )))
@@ -1487,6 +1501,8 @@ impl NativeUi {
         if self.panel != previous_panel {
             ctx.request_repaint();
         }
+        (bottom, actions)
+        });
         (bottom, actions)
     }
 
@@ -1597,7 +1613,7 @@ impl NativeUi {
     ) {
         ui.set_max_height(height);
         egui::Frame::popup(ui.style())
-            .rounding(14.0)
+            .corner_radius(14.0)
             .show(ui, |ui| {
                 ui.set_width((width - 16.0).max(1.0));
                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -2531,7 +2547,7 @@ impl NativeUi {
                     match page {
                         "nexora://home" if view.private => {
                             let width = (ui.available_width() - 16.0).clamp(120.0, 560.0);
-                            let height = ui.ctx().available_rect().height();
+                            let height = ui.ctx().content_rect().height();
                             ui.vertical_centered(|ui| {
                                 ui.add_space(((height - 260.0) * 0.36).clamp(12.0, 120.0));
                                 ui.heading(
@@ -2561,7 +2577,7 @@ impl NativeUi {
                                         bar.max - vec2(16.0, 4.0),
                                     ),
                                     egui::TextEdit::singleline(&mut self.page_query)
-                                        .frame(false)
+                                        .frame(egui::Frame::NONE)
                                         .margin(vec2(0.0, 8.0))
                                         .desired_width(width - 56.0)
                                         .hint_text("Search privately or enter a URL"),
@@ -2572,7 +2588,7 @@ impl NativeUi {
                                 );
                                 let search = ui.interact(
                                     icon,
-                                    ui.id().with("private-home-search"),
+                                    ui.scope_id().with("private-home-search"),
                                     Sense::click(),
                                 );
                                 let center = icon.center() + vec2(-1.0, -1.0);
@@ -2591,9 +2607,13 @@ impl NativeUi {
                                 }
                             });
                         }
+                        "nexora://source" => {
+                            ui.heading("Rendered page source");
+                            ui.label("Source data is available only while the source tab remains open.");
+                        }
                         "nexora://home" => {
                             let width = (ui.available_width() - 16.0).clamp(120.0, 560.0);
-                            let height = ui.ctx().available_rect().height();
+                            let height = ui.ctx().content_rect().height();
                             let compact = height < 300.0;
                             ui.vertical_centered(|ui| {
                                 ui.add_space(
@@ -2607,7 +2627,7 @@ impl NativeUi {
                                                 logo.id(),
                                                 vec2(64.0, 64.0),
                                             ))
-                                            .rounding(32.0),
+                                            .corner_radius(32.0),
                                         );
                                     }
                                 }
@@ -2635,7 +2655,7 @@ impl NativeUi {
                                         bar.max - vec2(16.0, 4.0),
                                     ),
                                     egui::TextEdit::singleline(&mut self.page_query)
-                                        .frame(false)
+                                        .frame(egui::Frame::NONE)
                                         .margin(vec2(0.0, 8.0))
                                         .desired_width(width - 56.0)
                                         .hint_text("Search the web"),
@@ -2645,7 +2665,7 @@ impl NativeUi {
                                     vec2(30.0, 32.0),
                                 );
                                 let search =
-                                    ui.interact(icon, ui.id().with("home-search"), Sense::click());
+                                    ui.interact(icon, ui.scope_id().with("home-search"), Sense::click());
                                 let center = icon.center() + vec2(-1.0, -1.0);
                                 let stroke = Stroke::new(1.8_f32, ui.visuals().text_color());
                                 ui.painter()
@@ -2689,7 +2709,7 @@ impl NativeUi {
                                                 if ui
                                                     .add_sized(
                                                         vec2(tile, 32.0),
-                                                        egui::Button::new(title).rounding(16.0),
+                                                        egui::Button::new(title).corner_radius(16.0),
                                                     )
                                                     .on_hover_text(&bookmark.title)
                                                     .clicked()
@@ -2702,7 +2722,7 @@ impl NativeUi {
                                                 .add_sized(
                                                     vec2(tile, 32.0),
                                                     egui::Button::new("Add shortcut")
-                                                        .rounding(16.0),
+                                                        .corner_radius(16.0),
                                                 )
                                                 .clicked()
                                             {
@@ -2720,7 +2740,7 @@ impl NativeUi {
                                     if ui
                                         .add(
                                             egui::Button::new("Customize appearance")
-                                                .rounding(14.0),
+                                                .corner_radius(14.0),
                                         )
                                         .clicked()
                                     {
@@ -3308,6 +3328,11 @@ impl NativeUi {
         if view.private && self.settings_section == "startup" {
             self.settings_section = "appearance".into();
         }
+        #[cfg(not(target_os = "windows"))]
+        if self.settings_section == "system" {
+            self.settings_section = "appearance".into();
+        }
+        #[cfg(target_os = "windows")]
         let sections: &[(&str, &str)] = if view.private {
             &[
                 ("appearance", "Appearance"),
@@ -3328,6 +3353,25 @@ impl NativeUi {
                 ("about", "About Nexora"),
             ]
         };
+        #[cfg(not(target_os = "windows"))]
+        let sections: &[(&str, &str)] = if view.private {
+            &[
+                ("appearance", "Appearance"),
+                ("search", "Search engine"),
+                ("downloads", "Downloads"),
+                ("privacy", "Privacy & security"),
+                ("about", "About Nexora"),
+            ]
+        } else {
+            &[
+                ("appearance", "Appearance"),
+                ("search", "Search engine"),
+                ("startup", "On startup"),
+                ("downloads", "Downloads"),
+                ("privacy", "Privacy & security"),
+                ("about", "About Nexora"),
+            ]
+        };
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_min_width(170.0);
@@ -3337,7 +3381,7 @@ impl NativeUi {
                     if ui
                         .add_sized(
                             vec2(168.0, 30.0),
-                            egui::SelectableLabel::new(selected, label),
+                            egui::Button::selectable(selected, label),
                         )
                         .clicked()
                     {
@@ -3629,6 +3673,8 @@ impl NativeUi {
                         }
                     }
                     "system" => {
+                        #[cfg(target_os = "windows")]
+                        {
                         ui.strong("System");
                         ui.add_space(6.0);
                         let mut memory_saver =
@@ -3644,6 +3690,7 @@ impl NativeUi {
                                 "memory_saver".into(),
                                 memory_saver.to_string(),
                             ));
+                        }
                         }
                     }
                     "about" => {
@@ -3762,7 +3809,7 @@ fn menu_button(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool 
         return false;
     }
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let p = ui.painter();
     if response.hovered() || response.has_focus() {
         p.rect_filled(rect, 7.0, ui.visuals().widgets.hovered.weak_bg_fill);
@@ -3781,6 +3828,7 @@ fn menu_button(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool 
             egui::Rect::from_center_size(center, vec2(w, h)),
             2.0,
             stroke,
+            egui::StrokeKind::Inside,
         );
     };
     match label {
@@ -4043,7 +4091,7 @@ fn format_shortcut_action(action: &str) -> &'static str {
         "find_previous" => "Find previous match",
         "print" => "Print page",
         "save_page" => "Save page as HTML",
-        "view_source" => "View page source",
+        "view_source" => "View rendered page source",
         "devtools" => "Toggle developer tools",
         "clear_browsing_data" => "Delete browsing data",
         "fullscreen" => "Toggle full screen",
@@ -4114,6 +4162,7 @@ impl egui::Widget for IconButton {
                     egui::Rect::from_center_size(point(0.0, 2.5), vec2(10.0, 7.5)),
                     1.5,
                     stroke,
+                    egui::StrokeKind::Inside,
                 );
                 let shackle: Vec<_> = (0..=16)
                     .map(|i| {
@@ -4247,9 +4296,8 @@ impl egui::Widget for IconButton {
             #[cfg(target_os = "windows")]
             Icon::Extensions => "Extensions",
         };
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-        });
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
         response
     }
 }
@@ -4275,6 +4323,7 @@ fn window_control(ui: &mut Ui, kind: u8) -> egui::Response {
             egui::Rect::from_center_size(center, vec2(10.0, 10.0)),
             0.0,
             stroke,
+            egui::StrokeKind::Inside,
         ),
         _ => {
             ui.painter()
@@ -4294,11 +4343,12 @@ mod tests {
     fn enter_submits_a_single_line_edit_after_focus_is_released() {
         let ctx = Context::default();
         let mut value = String::from("example");
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.text_edit_singleline(&mut value).request_focus();
             });
         });
+        output.drop_without_applying_deltas();
         let mut submitted = false;
         let input = egui::RawInput {
             events: vec![egui::Event::Key {
@@ -4310,11 +4360,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 submitted = enter_submitted(&ui.text_edit_singleline(&mut value));
             });
         });
+        output.drop_without_applying_deltas();
         assert!(submitted);
     }
 }

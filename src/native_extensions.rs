@@ -10,10 +10,7 @@ use webview2_com::{
     },
     ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
 };
-use windows::{
-    core::{Interface, PCWSTR, PWSTR},
-    Win32::Foundation::BOOL,
-};
+use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
 use wry::{WebView, WebViewExtWindows};
 
 fn profile(view: &WebView) -> windows::core::Result<ICoreWebView2Profile7> {
@@ -60,7 +57,7 @@ pub fn list(view: &WebView, proxy: EventLoopProxy<BrowserAction>) -> windows::co
         profile.GetBrowserExtensions(&ProfileGetBrowserExtensionsCompletedHandler::create(
             Box::new(move |result, list| {
                 let items = result
-                    .and_then(|_| list.ok_or_else(windows::core::Error::from_win32))
+                    .and_then(|_| list.ok_or_else(windows::core::Error::from_thread))
                     .and_then(|list| entries(&list))
                     .map_err(|_| "Could not read extensions from WebView2.".to_owned());
                 let _ = proxy.send_event(BrowserAction::ExtensionsListed(items));
@@ -91,7 +88,7 @@ pub fn install(
                         .and_then(|_| {
                             extension
                                 .map(|_| ())
-                                .ok_or_else(windows::core::Error::from_win32)
+                                .ok_or_else(windows::core::Error::from_thread)
                         })
                         .map_err(|_| "WebView2 could not install this extension.".to_owned());
                     let _ = proxy.send_event(BrowserAction::ExtensionChanged(result));
@@ -114,7 +111,7 @@ pub fn change(
         profile.GetBrowserExtensions(&ProfileGetBrowserExtensionsCompletedHandler::create(
             Box::new(move |result, list| {
                 let started = result.and_then(|_| {
-                    let list = list.ok_or_else(windows::core::Error::from_win32)?;
+                    let list = list.ok_or_else(windows::core::Error::from_thread)?;
                     let mut count = 0;
                     list.Count(&mut count)?;
                     for index in 0..count {
@@ -125,7 +122,7 @@ pub fn change(
                         let done = proxy.clone();
                         return if let Some(enabled) = enabled {
                             extension.Enable(
-                                BOOL::from(enabled),
+                                enabled,
                                 &BrowserExtensionEnableCompletedHandler::create(Box::new(
                                     move |result| {
                                         let _ = done.send_event(BrowserAction::ExtensionChanged(
@@ -149,7 +146,7 @@ pub fn change(
                             ))
                         };
                     }
-                    Err(windows::core::Error::from_win32())
+                    Err(windows::core::Error::from_thread())
                 });
                 if started.is_err() {
                     let _ = proxy.send_event(BrowserAction::ExtensionChanged(Err(

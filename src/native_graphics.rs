@@ -27,6 +27,7 @@ pub struct NativeGraphics {
     context: PossiblyCurrentContext,
     ui: egui::Context,
     input: egui::RawInput,
+    modifiers: egui::Modifiers,
     pointer: egui::Pos2,
     started: Instant,
     size: PhysicalSize<u32>,
@@ -104,7 +105,7 @@ impl NativeGraphics {
             let mut fonts = egui::FontDefinitions::default();
             fonts
                 .font_data
-                .insert(name.into(), egui::FontData::from_owned(bytes));
+                .insert(name.into(), egui::FontData::from_owned(bytes).into());
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
@@ -120,6 +121,7 @@ impl NativeGraphics {
             context,
             ui,
             input: egui::RawInput::default(),
+            modifiers: egui::Modifiers::default(),
             pointer: egui::Pos2::ZERO,
             started: Instant::now(),
             size,
@@ -164,7 +166,7 @@ impl NativeGraphics {
                     pos: self.pointer,
                     button,
                     pressed: *state == ElementState::Pressed,
-                    modifiers: self.input.modifiers,
+                    modifiers: self.modifiers,
                 });
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -181,12 +183,14 @@ impl NativeGraphics {
                 self.input.events.push(egui::Event::MouseWheel {
                     unit,
                     delta,
-                    modifiers: self.input.modifiers,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: self.modifiers,
                 });
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
-                let modifiers = self.input.modifiers;
+                let modifiers = self.modifiers;
                 let key = match &event.logical_key {
                     tao::keyboard::Key::Character(text) => egui::Key::from_name(text),
                     _ => None,
@@ -229,7 +233,7 @@ impl NativeGraphics {
     }
 
     fn modifiers(&mut self, modifiers: ModifiersState) {
-        self.input.modifiers = egui::Modifiers {
+        self.modifiers = egui::Modifiers {
             alt: modifiers.alt_key(),
             ctrl: modifiers.control_key(),
             shift: modifiers.shift_key(),
@@ -240,6 +244,9 @@ impl NativeGraphics {
                 modifiers.control_key()
             },
         };
+        self.input
+            .events
+            .push(egui::Event::ModifiersChanged(self.modifiers));
     }
 
     pub fn paste(&mut self, text: String) {
@@ -265,7 +272,7 @@ impl NativeGraphics {
             ),
         ));
         self.input.time = Some(self.started.elapsed().as_secs_f64());
-        let output = self.ui.run(self.input.take(), draw);
+        let mut output = self.ui.run_pass(self.input.take(), draw);
         let repaint = output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -277,12 +284,12 @@ impl NativeGraphics {
             size,
             output.pixels_per_point,
             &shapes,
-            &output.textures_delta,
+            &mut output.textures_delta,
         );
         if let Some(path) = self.capture.take() {
             let image = self.painter.read_screen_rgba(size);
             let pixels: Vec<u8> = image
-                .pixels
+                .pixels()
                 .iter()
                 .flat_map(|color| color.to_array())
                 .collect();
@@ -296,7 +303,16 @@ impl NativeGraphics {
             encoder.write_header()?.write_image_data(&pixels)?;
         }
         self.surface.swap_buffers(&self.context)?;
-        Ok((output.platform_output.copied_text, repaint))
+        let copied_text = output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        Ok((copied_text, repaint))
     }
 }
 

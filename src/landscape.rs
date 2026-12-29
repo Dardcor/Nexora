@@ -40,7 +40,7 @@ pub fn dusk() -> ColorImage {
             .collect()
     });
     let colors = [[83, 65, 111], [48, 40, 83], [29, 32, 61], [18, 24, 43]];
-    let mut image = ColorImage::new([WIDTH, HEIGHT], Color32::BLACK);
+    let mut pixels = vec![Color32::BLACK; WIDTH * HEIGHT];
     for y in 0..HEIGHT {
         let fy = y as f32 / HEIGHT as f32;
         for (x, _) in ridges[0].iter().enumerate() {
@@ -76,10 +76,10 @@ pub fn dusk() -> ColorImage {
                     color = mix([r, g, b], [r / 2, g / 2, b / 2], shade);
                 }
             }
-            image.pixels[y * WIDTH + x] = color;
+            pixels[y * WIDTH + x] = color;
         }
     }
-    image
+    ColorImage::new([WIDTH, HEIGHT], pixels)
 }
 
 #[cfg(test)]
@@ -89,9 +89,9 @@ mod tests {
     #[test]
     fn landscape_is_deterministic_and_full_size() {
         let image = dusk();
-        assert_eq!(image.size, [WIDTH, HEIGHT]);
-        assert_eq!(image.pixels.len(), WIDTH * HEIGHT);
-        assert_ne!(image.pixels[0], image.pixels[WIDTH * (HEIGHT - 1)]);
-        assert_eq!(image.pixels, dusk().pixels);
+        assert_eq!(image.resolution(), [WIDTH, HEIGHT]);
+        assert_eq!(image.pixels().len(), WIDTH * HEIGHT);
+        assert_ne!(image.pixels()[0], image.pixels()[WIDTH * (HEIGHT - 1)]);
+        assert_eq!(image.pixels(), dusk().pixels());
     }
 }

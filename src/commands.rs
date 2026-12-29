@@ -82,8 +82,17 @@ pub enum BrowserAction {
     HtmlFullscreenChanged(bool),
     Print,
     SavePage,
+    PageSaved {
+        path: String,
+        success: bool,
+    },
     CopyUrl,
     ViewSource,
+    ViewSourceReady {
+        tab_id: String,
+        origin: String,
+        source: String,
+    },
     DevTools,
     FindInPage(String),
     FindStep(bool),

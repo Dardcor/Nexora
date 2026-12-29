@@ -8,6 +8,20 @@ use std::{error::Error, sync::Arc};
 use tao::{event_loop::EventLoopProxy, window::Window};
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
+pub fn find_in_page_script(query: &str, forward: bool) -> String {
+    if query.is_empty() {
+        return "window.getSelection && window.getSelection().removeAllRanges();".to_owned();
+    }
+    let encoded = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
+    let backward = if forward { "false" } else { "true" };
+    format!("window.find && window.find({encoded}, false, {backward}, true, false, false, false);")
+}
+
+pub fn find_in_page(view: &WebView, query: &str, forward: bool) {
+    let script = find_in_page_script(query, forward);
+    let _ = view.evaluate_script(&script);
+}
+
 pub struct Services {
     pub proxy: EventLoopProxy<BrowserAction>,
     pub security: Arc<NexoraSecurityManager>,
@@ -20,7 +34,7 @@ pub fn storage_view(
     private: bool,
     db: &NexoraDatabase,
 ) -> Result<WebView, Box<dyn Error>> {
-    let view = WebViewBuilder::with_web_context(context)
+    let view = WebViewBuilder::new_with_web_context(context)
         .with_visible(false)
         .with_incognito(private)
         .with_url("about:blank");
@@ -98,17 +112,17 @@ pub fn create(
     let finish_downloads = Arc::clone(&active_downloads);
     let source_url_for_dl = url.to_owned();
     let nav_security = Arc::clone(&security);
-    let view = WebViewBuilder::with_web_context(context)
+    let view = WebViewBuilder::new_with_web_context(context)
         .with_bounds(bounds)
         .with_incognito(private)
         .with_visible(false)
         .with_devtools(true)
         .with_url("about:blank")
-        .with_new_window_req_handler(move |url| {
+        .with_new_window_req_handler(move |url: String, _| {
             if is_web_url(&url) {
                 let _ = popup_proxy.send_event(BrowserAction::OpenLink(url));
             }
-            false
+            wry::NewWindowResponse::Deny
         })
         .with_navigation_handler(move |url| {
             if url == "about:blank" {

@@ -29,6 +29,12 @@ use tao::{
 };
 use wry::{Rect, WebContext, WebView};
 
+const MAX_CAPTURED_PAGE_BYTES: usize = 16 * 1024 * 1024;
+
+fn decode_script_string(result: &str) -> Option<String> {
+    serde_json::from_str(result).ok()
+}
+
 fn theme_preference(value: &str) -> Option<tao::window::Theme> {
     match value {
         "light" => Some(tao::window::Theme::Light),
@@ -44,6 +50,7 @@ pub struct Browser {
     app: NexoraApp,
     tabs: TabManager,
     views: HashMap<String, WebView>,
+    sources: HashMap<String, (String, String)>,
     histories: HashMap<String, PageHistory>,
     #[cfg(target_os = "windows")]
     nav_states: HashMap<String, (bool, bool)>,
@@ -166,6 +173,7 @@ impl Browser {
             app,
             tabs,
             views: HashMap::new(),
+            sources: HashMap::new(),
             histories,
             #[cfg(target_os = "windows")]
             nav_states: HashMap::new(),
@@ -405,6 +413,7 @@ impl Browser {
                 #[cfg(target_os = "windows")]
                 loading,
                 reader,
+                source: self.sources.get(&active),
                 online_terms: &self.online_terms,
                 online_query: &self.last_query,
                 active_downloads: self.downloads.values().sum(),
@@ -513,7 +522,7 @@ impl Browser {
         let reader_active = self.readers.contains_key(&id);
         #[cfg(not(target_os = "windows"))]
         let reader_active = false;
-        let should_show = is_web_url(&url) && !reader_active;
+        let should_show = is_web_url(&url) && !reader_active && !self.sources.contains_key(&id);
         if should_show && !self.views.contains_key(&id) {
             let created = tab_webview::create(
                 &self.window,
@@ -660,6 +669,7 @@ impl Browser {
             t.title = desktop::tab_title(url).to_owned();
             t.favicon.clear();
         });
+        self.sources.remove(id);
         self.ui.close_panel();
         self.save();
     }
@@ -724,6 +734,7 @@ impl Browser {
         }
         if self.tabs.close(id) {
             self.views.remove(id);
+            self.sources.remove(id);
             self.histories.remove(id);
             #[cfg(target_os = "windows")]
             {
@@ -1132,47 +1143,72 @@ impl Browser {
             }
             Action::SavePage => {
                 let id = self.active();
-                if let Some(view) = self.views.get(&id) {
-                    #[cfg(target_os = "windows")]
-                    {
-                        let title = self
-                            .tabs
-                            .records()
-                            .iter()
-                            .find(|t| t.id == id)
-                            .map_or("page", |t| t.title.as_str());
-                        let safe: String = title
-                            .chars()
-                            .map(|c| {
-                                if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
-                                    c
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .take(64)
-                            .collect();
-                        let name = format!(
-                            "{}.html",
-                            if safe.trim().is_empty() {
-                                "page"
+                if let (Some(_origin), Some(view)) = (
+                    self.url(&id)
+                        .filter(|url| is_web_url(url))
+                        .map(str::to_owned),
+                    self.views.get(&id),
+                ) {
+                    let title = self
+                        .tabs
+                        .records()
+                        .iter()
+                        .find(|tab| tab.id == id)
+                        .map_or("page", |tab| tab.title.as_str());
+                    let safe: String = title
+                        .chars()
+                        .map(|character| {
+                            if character.is_alphanumeric()
+                                || character == ' '
+                                || character == '-'
+                                || character == '_'
+                            {
+                                character
                             } else {
-                                safe.trim()
+                                '_'
                             }
-                        );
-                        let target = crate::downloads::unique_download(
-                            &crate::downloads::download_dir(&self.app.db),
-                            &name,
-                        );
-                        if crate::native_windows::save_page_to(view, target.clone()) {
-                            self.ui
-                                .notify(format!("Saving page to {}", target.display()));
+                        })
+                        .take(64)
+                        .collect();
+                    let name = format!(
+                        "{}.html",
+                        if safe.trim().is_empty() {
+                            "page"
                         } else {
-                            self.ui.notify("Could not save this page.");
+                            safe.trim()
                         }
+                    );
+                    let target = crate::downloads::unique_download(
+                        &crate::downloads::download_dir(&self.app.db),
+                        &name,
+                    );
+                    let path = target.display().to_string();
+                    let proxy = self.proxy.clone();
+                    let callback_target = target.clone();
+                    let result = view.evaluate_script_with_callback(
+                        "document.documentElement ? document.documentElement.outerHTML : \"\"",
+                        move |result| {
+                            let target = callback_target.clone();
+                            let proxy = proxy.clone();
+                            std::thread::spawn(move || {
+                                let success = decode_script_string(&result).is_some_and(|html| {
+                                    html.len() <= MAX_CAPTURED_PAGE_BYTES
+                                        && std::fs::write(&target, html).is_ok()
+                                });
+                                let _ = proxy.send_event(Action::PageSaved {
+                                    path: target.display().to_string(),
+                                    success,
+                                });
+                            });
+                        },
+                    );
+                    if result.is_ok() {
+                        self.ui.notify(format!("Saving page to {path}"));
+                    } else {
+                        self.ui.notify("Could not save this page.");
                     }
-                    #[cfg(not(target_os = "windows"))]
-                    let _ = view.print();
+                } else {
+                    self.ui.notify("Open a web page before saving it.");
                 }
             }
             Action::CopyUrl => {
@@ -1185,8 +1221,36 @@ impl Browser {
                 }
             }
             Action::ViewSource => {
-                if let Some(view) = self.shown.as_ref().and_then(|id| self.views.get(id)) {
-                    view.open_devtools();
+                let id = self.active();
+                if let (Some(origin), Some(view)) = (
+                    self.url(&id)
+                        .filter(|url| is_web_url(url))
+                        .map(str::to_owned),
+                    self.views.get(&id),
+                ) {
+                    let proxy = self.proxy.clone();
+                    let source_tab = id.clone();
+                    if view
+                        .evaluate_script_with_callback(
+                            "document.documentElement ? document.documentElement.outerHTML : \"\"",
+                            move |result| {
+                                if let Some(source) = decode_script_string(&result)
+                                    .filter(|source| source.len() <= MAX_CAPTURED_PAGE_BYTES)
+                                {
+                                    let _ = proxy.send_event(Action::ViewSourceReady {
+                                        tab_id: source_tab.clone(),
+                                        origin: origin.clone(),
+                                        source,
+                                    });
+                                }
+                            },
+                        )
+                        .is_err()
+                    {
+                        self.ui.notify("Could not read this page source.");
+                    }
+                } else {
+                    self.ui.notify("Open a web page before viewing its source.");
                 }
             }
             Action::DevTools => {
@@ -1197,34 +1261,25 @@ impl Browser {
             Action::FindInPage(query) => {
                 let id = self.active();
                 self.ui.set_find_query(query.clone());
-                #[cfg(target_os = "windows")]
                 if let Some(view) = self.views.get(&id) {
-                    crate::native_windows::find_in_page(view, &query, true);
+                    crate::tab_webview::find_in_page(view, &query, true);
                 }
-                #[cfg(not(target_os = "windows"))]
-                let _ = id;
             }
             Action::FindStep(forward) => {
                 let query = self.ui.find_query().to_owned();
                 let id = self.active();
-                #[cfg(target_os = "windows")]
                 if !query.is_empty() {
                     if let Some(view) = self.views.get(&id) {
-                        crate::native_windows::find_in_page(view, &query, forward);
+                        crate::tab_webview::find_in_page(view, &query, forward);
                     }
                 }
-                #[cfg(not(target_os = "windows"))]
-                let _ = (query, id, forward);
             }
             Action::FindClose => {
                 let id = self.active();
                 self.ui.hide_find();
-                #[cfg(target_os = "windows")]
                 if let Some(view) = self.views.get(&id) {
-                    crate::native_windows::find_in_page(view, "", true);
+                    crate::tab_webview::find_in_page(view, "", true);
                 }
-                #[cfg(not(target_os = "windows"))]
-                let _ = id;
             }
             #[cfg(target_os = "windows")]
             Action::ToggleReader => {
@@ -1795,6 +1850,31 @@ impl Browser {
                     }
                 }
             }
+            Action::PageSaved { path, success } => {
+                self.ui.notify(if success {
+                    format!("Page HTML saved to {path}")
+                } else {
+                    "Could not save this page.".into()
+                });
+            }
+            Action::ViewSourceReady {
+                tab_id,
+                origin,
+                source,
+            } => {
+                if self.url(&tab_id) == Some(origin.as_str())
+                    && is_web_url(&origin)
+                    && source.len() <= MAX_CAPTURED_PAGE_BYTES
+                {
+                    self.new_tab("nexora://source");
+                    let source_id = self.active();
+                    self.sources.insert(source_id.clone(), (origin, source));
+                    self.tabs.update(&source_id, |tab| {
+                        tab.title = "Page source".into();
+                    });
+                    self.save();
+                }
+            }
             #[cfg(target_os = "windows")]
             Action::PermissionRequest { id, origin, kind } => {
                 self.pending_permissions.push((id, origin, kind));
@@ -1897,5 +1977,28 @@ impl Drop for Browser {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         self.flush_blocks();
+    }
+}
+
+#[cfg(test)]
+mod browser_action_tests {
+    use super::decode_script_string;
+    use crate::tab_webview::find_in_page_script;
+
+    #[test]
+    fn find_script_escapes_page_query() {
+        let query = "a\";alert(1)//";
+        let script = find_in_page_script(query, true);
+        assert!(script.contains(&serde_json::to_string(query).unwrap()));
+        assert!(script.ends_with("true, false, false, false);"));
+    }
+
+    #[test]
+    fn decode_script_string_rejects_non_string_results() {
+        assert_eq!(
+            decode_script_string("\"<main>ok</main>\""),
+            Some("<main>ok</main>".into())
+        );
+        assert_eq!(decode_script_string("null"), None);
     }
 }

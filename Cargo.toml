@@ -25,34 +25,34 @@ default = ["desktop"]
 desktop = ["dep:wry", "dep:tao", "dep:ureq", "dep:egui", "dep:egui_glow", "dep:glutin", "dep:raw-window-handle", "dep:arboard", "dep:png"]
 
 [dependencies]
-wry = { version = "0.47", features = ["devtools"], optional = true }
-tao = { version = "0.30", optional = true }
-ureq = { version = "2.12", default-features = false, features = ["tls"], optional = true }
-egui = { version = "0.29.1", optional = true }
-egui_glow = { version = "0.29.1", optional = true }
+wry = { version = "0.58.2", features = ["devtools"], optional = true }
+tao = { version = "0.38.0", optional = true }
+ureq = { version = "3.6.1", default-features = false, features = ["rustls"], optional = true }
+egui = { version = "0.38.1", optional = true }
+egui_glow = { version = "0.38.1", optional = true }
 glutin = { version = "0.32.3", optional = true }
-raw-window-handle = { version = "0.6", optional = true }
-arboard = { version = "3.4", default-features = false, optional = true }
+raw-window-handle = { version = "0.6.2", optional = true }
+arboard = { version = "3.7.0", default-features = false, optional = true }
 png = { version = "0.18.1", optional = true }
-parking_lot = "0.12"
+parking_lot = "0.13.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
-aes-gcm = "0.10"
-argon2 = "0.5"
-rand = "0.8"
-sha2 = "0.10"
-base64 = "0.22"
-zeroize = "1.9"
+aes-gcm = "0.11.1"
+argon2 = "0.6.0"
+rand = "0.10.5"
+sha2 = "0.11.3"
+base64 = "0.23.1"
+zeroize = "1.9.2"
 url = "2.5.9"
-regex = "1.10"
-chrono = { version = "0.4", features = ["serde"] }
-directories = "5.0"
-uuid = { version = "1.10", features = ["v4", "serde"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+regex = "1.13.2"
+chrono = { version = "0.4.46", features = ["serde"] }
+directories = "6.0.0"
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [target.'cfg(windows)'.build-dependencies]
-winres = "0.1"
+winres = "0.1.12"
 
 [target.'cfg(windows)'.dependencies]
-webview2-com = "0.33"
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+webview2-com = "0.39.1"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

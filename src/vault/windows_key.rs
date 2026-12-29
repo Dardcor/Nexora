@@ -1,6 +1,6 @@
 use super::{NexoraDatabase, VaultCrypto};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use std::{error::Error, ptr, slice};
 use windows::{
     core::w,
@@ -44,12 +44,12 @@ fn protect(data: &[u8], encrypt: bool) -> windows::core::Result<Zeroizing<Vec<u8
             )?;
         }
         if output.pbData.is_null() || output.cbData == 0 {
-            return Err(windows::core::Error::from_win32());
+            return Err(windows::core::Error::from_thread());
         }
         let result =
             Zeroizing::new(slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec());
         ptr::write_bytes(output.pbData, 0, output.cbData as usize);
-        let _ = LocalFree(HLOCAL(output.pbData.cast()));
+        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
         Ok(result)
     }
 }
@@ -62,7 +62,7 @@ pub fn open_vault(db: &NexoraDatabase) -> Result<VaultCrypto, Box<dyn Error>> {
                 return Err("Vault contains records without a protected key".into());
             }
             let mut key = Zeroizing::new([0u8; 32]);
-            OsRng.fill_bytes(key.as_mut());
+            SysRng.try_fill_bytes(key.as_mut())?;
             let protected = protect(key.as_ref(), true)?;
             db.get_or_insert_setting(KEY_SETTING, &STANDARD.encode(protected.as_slice()))?
         }

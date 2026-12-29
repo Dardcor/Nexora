@@ -3,7 +3,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use argon2::Argon2;
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use std::fmt;
 
 pub const SALT_LEN: usize = 16;
@@ -12,6 +12,7 @@ pub const NONCE_LEN: usize = 12;
 #[derive(Debug)]
 pub enum CryptoError {
     KeyDerivationFailed,
+    RandomGenerationFailed,
     EncryptionFailed,
     DecryptionFailed,
     InvalidDataLength,
@@ -21,6 +22,9 @@ impl fmt::Display for CryptoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CryptoError::KeyDerivationFailed => write!(f, "Failed to derive vault master key"),
+            CryptoError::RandomGenerationFailed => {
+                write!(f, "Failed to obtain secure random bytes")
+            }
             CryptoError::EncryptionFailed => write!(f, "Failed to encrypt data"),
             CryptoError::DecryptionFailed => {
                 write!(f, "Failed to decrypt data or authentication tag mismatch")
@@ -51,7 +55,9 @@ impl VaultCrypto {
             Some(s) => s.to_vec(),
             None => {
                 let mut random_salt = vec![0u8; SALT_LEN];
-                OsRng.fill_bytes(&mut random_salt);
+                SysRng
+                    .try_fill_bytes(&mut random_salt)
+                    .map_err(|_| CryptoError::RandomGenerationFailed)?;
                 random_salt
             }
         };
@@ -71,12 +77,14 @@ impl VaultCrypto {
 
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        SysRng
+            .try_fill_bytes(&mut nonce_bytes)
+            .map_err(|_| CryptoError::RandomGenerationFailed)?;
+        let nonce = Nonce::from(nonce_bytes);
 
         let ciphertext = self
             .cipher
-            .encrypt(nonce, plaintext)
+            .encrypt(&nonce, plaintext)
             .map_err(|_| CryptoError::EncryptionFailed)?;
 
         let mut result = Vec::with_capacity(NONCE_LEN + ciphertext.len());
@@ -91,10 +99,13 @@ impl VaultCrypto {
         }
 
         let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN);
-        let nonce = Nonce::from_slice(nonce_bytes);
+        let nonce_bytes: [u8; NONCE_LEN] = nonce_bytes
+            .try_into()
+            .map_err(|_| CryptoError::InvalidDataLength)?;
+        let nonce = Nonce::from(nonce_bytes);
 
         self.cipher
-            .decrypt(nonce, ciphertext)
+            .decrypt(&nonce, ciphertext)
             .map_err(|_| CryptoError::DecryptionFailed)
     }
 }

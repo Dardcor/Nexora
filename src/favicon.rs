@@ -71,7 +71,7 @@ mod tests {
             "data:image/png;base64,{}",
             STANDARD.encode(include_bytes!("../assets/icon-256.png"))
         );
-        assert_eq!(decode(&image).unwrap().size, [256, 256]);
+        assert_eq!(decode(&image).unwrap().resolution(), [256, 256]);
         let oversized = format!(
             "data:image/png;base64,{}",
             STANDARD.encode(include_bytes!("../assets/icon-512.png"))

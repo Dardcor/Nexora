@@ -1,5 +1,5 @@
 use super::{NexoraDatabase, VaultCrypto};
-use rand::{rngs::OsRng, seq::SliceRandom};
+use rand::{rng, seq::IndexedRandom};
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 use url::Url;
@@ -148,7 +148,7 @@ pub fn delete(db: &NexoraDatabase, id: &str) -> Result<bool, Box<dyn Error>> {
 
 pub fn generate() -> Secret {
     let alphabet = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*+-=?";
-    let mut rng = OsRng;
+    let mut rng = rng();
     let password = (0..24)
         .filter_map(|_| alphabet.choose(&mut rng).copied())
         .map(char::from)

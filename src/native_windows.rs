@@ -29,9 +29,8 @@ use webview2_com::{
     WebResourceRequestedEventHandler,
 };
 use windows::{
-    core::{w, Interface, PCWSTR, PWSTR},
+    core::{w, Interface, BOOL, PCWSTR, PWSTR},
     Win32::{
-        Foundation::BOOL,
         System::Com::IStream,
         UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT},
     },
@@ -45,15 +44,15 @@ pub fn disable_engine_autofill(view: &WebView) -> windows::core::Result<()> {
             .CoreWebView2()?
             .Settings()?
             .cast::<ICoreWebView2Settings4>()?;
-        settings.SetIsPasswordAutosaveEnabled(BOOL::from(false))?;
-        settings.SetIsGeneralAutofillEnabled(BOOL::from(false))
+        settings.SetIsPasswordAutosaveEnabled(false)?;
+        settings.SetIsGeneralAutofillEnabled(false)
     }
 }
 
 pub fn set_reputation_checking(view: &WebView, enabled: bool) -> windows::core::Result<()> {
     let settings = unsafe { view.controller().CoreWebView2()?.Settings()? }
         .cast::<ICoreWebView2Settings8>()?;
-    unsafe { settings.SetIsReputationCheckingRequired(BOOL::from(enabled)) }
+    unsafe { settings.SetIsReputationCheckingRequired(enabled) }
 }
 
 pub fn is_private(view: &WebView) -> bool {
@@ -122,7 +121,7 @@ pub fn watch_shortcuts(
                     if matches!(action, "find" | "find_next" | "find_previous") {
                         return Ok(());
                     }
-                    args.SetHandled(BOOL::from(true))?;
+                    args.SetHandled(true)?;
                     let _ = proxy.send_event(BrowserAction::Shortcut {
                         tab_id: tab_id.clone(),
                         action: action.to_owned(),
@@ -145,67 +144,6 @@ pub fn hard_reload(view: &WebView) {
                 &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
             )
         };
-    }
-}
-
-pub fn find_in_page(view: &WebView, query: &str, forward: bool) {
-    if query.is_empty() {
-        let _ =
-            view.evaluate_script("window.getSelection && window.getSelection().removeAllRanges();");
-        return;
-    }
-    let encoded = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
-    let backward = if forward { "false" } else { "true" };
-    let script = format!(
-        "window.find && window.find({encoded}, false, {backward}, true, false, false, false);"
-    );
-    let _ = view.evaluate_script(&script);
-}
-
-pub fn save_page_to(view: &WebView, target: std::path::PathBuf) -> bool {
-    let Ok(core) = (unsafe { view.controller().CoreWebView2() }) else {
-        return false;
-    };
-    let next = core.clone();
-    let callback =
-        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, data| {
-            let Some(node) = result
-                .ok()
-                .and_then(|_| serde_json::from_str::<serde_json::Value>(&data).ok())
-                .and_then(|v| v["root"]["nodeId"].as_u64())
-            else {
-                return Ok(());
-            };
-            let params: Vec<u16> = serde_json::json!({ "nodeId": node })
-                .to_string()
-                .encode_utf16()
-                .chain(Some(0))
-                .collect();
-            let path = target.clone();
-            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                move |result, data| {
-                    if let Some(html) = result
-                        .ok()
-                        .and_then(|_| serde_json::from_str::<serde_json::Value>(&data).ok())
-                        .and_then(|v| v["outerHTML"].as_str().map(str::to_owned))
-                    {
-                        let _ = std::fs::write(&path, html);
-                    }
-                    Ok(())
-                },
-            ));
-            let _ = unsafe {
-                next.CallDevToolsProtocolMethod(
-                    w!("DOM.getOuterHTML"),
-                    PCWSTR::from_raw(params.as_ptr()),
-                    &handler,
-                )
-            };
-            Ok(())
-        }));
-    unsafe {
-        core.CallDevToolsProtocolMethod(w!("DOM.getDocument"), w!(r#"{"depth":0}"#), &callback)
-            .is_ok()
     }
 }
 
@@ -539,7 +477,7 @@ pub fn watch_media(view: &WebView, tab_id: &str, proxy: EventLoopProxy<BrowserAc
 pub fn set_muted(view: &WebView, muted: bool) {
     if let Ok(core) = unsafe { view.controller().CoreWebView2() } {
         if let Ok(audio) = core.cast::<ICoreWebView2_8>() {
-            let _ = unsafe { audio.SetIsMuted(BOOL::from(muted)) };
+            let _ = unsafe { audio.SetIsMuted(muted) };
         }
     }
 }
@@ -659,7 +597,7 @@ pub fn watch_permissions(
                 let Ok(options) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() else {
                     return deny();
                 };
-                if options.SetSavesInProfile(BOOL::from(false)).is_err() {
+                if options.SetSavesInProfile(false).is_err() {
                     return deny();
                 }
                 let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();

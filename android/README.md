@@ -8,7 +8,7 @@ Unduh APK dari [GitHub Releases](https://github.com/Dardcor/Nexora/releases). Pi
 
 ## Persyaratan
 
-Pasang Rust stabil, JDK 17, Gradle 8.13, Android SDK Platform 35, Build Tools 35.0.0, dan NDK 28.2.13676358. Atur `ANDROID_HOME` dan `ANDROID_NDK_HOME` ke direktori SDK dan NDK.
+Pasang Rust 1.101.0 atau lebih baru, JDK 27, Gradle 9.9.4, Android SDK Platform 36, Build Tools 37.0.0, dan NDK 30.0.16248370. Atur `ANDROID_HOME` dan `ANDROID_NDK_HOME` ke direktori SDK dan NDK.
 
 ## Build untuk pengujian
 

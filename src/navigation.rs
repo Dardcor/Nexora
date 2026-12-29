@@ -11,6 +11,7 @@ pub fn internal_page(value: &str) -> bool {
                 | "nexora://settings"
                 | "nexora://about"
                 | "nexora://shortcuts"
+                | "nexora://source"
         )
 }
 
