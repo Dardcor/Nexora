@@ -136,6 +136,7 @@ pub enum BrowserAction {
         sites: bool,
     },
     OpenDownload(String),
+    ConfirmOpenDownload(String),
     ShowDownloadInFolder(String),
     DeleteDownload(String),
     ClearCompletedDownloads,

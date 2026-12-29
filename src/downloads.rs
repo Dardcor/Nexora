@@ -1,6 +1,22 @@
 use nexora::vault::NexoraDatabase;
 use std::path::{Path, PathBuf};
 
+const EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "app", "appx", "bat", "cmd", "command", "com", "cpl", "deb", "desktop", "dll", "dmg", "exe",
+    "hta", "jar", "js", "jse", "lnk", "msi", "msp", "msix", "pkg", "pif", "ps1", "psm1", "reg",
+    "rpm", "run", "scr", "sh", "sys", "vbe", "vbs", "wsf", "wsh",
+];
+
+pub fn is_potentially_executable(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            EXECUTABLE_EXTENSIONS
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        })
+}
+
 pub fn download_dir(db: &NexoraDatabase) -> PathBuf {
     let configured = PathBuf::from(db.get_setting("download_directory", ""));
     if configured.is_absolute() && configured.is_dir() {
@@ -82,4 +98,26 @@ pub fn open_in_os(path: &Path) {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let command = "xdg-open";
     let _ = std::process::Command::new(command).arg(path).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_potentially_executable;
+    use std::path::Path;
+
+    #[test]
+    fn executable_download_extensions_are_detected_case_insensitively() {
+        for path in [
+            "setup.exe",
+            "Installer.MSI",
+            "run.sh",
+            "tool.PS1",
+            "script.Js",
+        ] {
+            assert!(is_potentially_executable(Path::new(path)));
+        }
+        for path in ["photo.png", "document.pdf", "archive.zip"] {
+            assert!(!is_potentially_executable(Path::new(path)));
+        }
+    }
 }

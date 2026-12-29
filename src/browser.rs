@@ -1493,6 +1493,13 @@ impl Browser {
                 });
             }
             Action::OpenDownload(path) => {
+                if crate::downloads::is_potentially_executable(Path::new(&path)) {
+                    self.ui.confirm_download(path);
+                } else {
+                    crate::downloads::open_download(Path::new(&path), &self.app.db);
+                }
+            }
+            Action::ConfirmOpenDownload(path) => {
                 crate::downloads::open_download(Path::new(&path), &self.app.db)
             }
             Action::ShowDownloadInFolder(path) => {

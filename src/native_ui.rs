@@ -41,6 +41,7 @@ enum Panel {
     BookmarkBarItem(String),
     BookmarkBarOverflow,
     Downloads,
+    ConfirmDownload(String),
     ClearData,
     ProfileName(bool),
     Import,
@@ -304,6 +305,10 @@ impl NativeUi {
         self.panel = Some(Panel::ClearData);
     }
 
+    pub fn confirm_download(&mut self, path: String) {
+        self.panel = Some(Panel::ConfirmDownload(path));
+    }
+
     pub fn refresh_page(&mut self) {
         self.close_panel();
         self.address = address_text(&self.address_url);
@@ -393,6 +398,13 @@ impl NativeUi {
         visuals.selection.bg_fill = accent;
         visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
         visuals.widgets.active.bg_fill = accent;
+        let checkbox_stroke = if dark {
+            Color32::from_rgb(164, 170, 182)
+        } else {
+            Color32::from_rgb(104, 111, 124)
+        };
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.2, checkbox_stroke);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.4, checkbox_stroke);
         visuals.panel_fill = if view.private {
             Color32::from_rgb(24, 22, 32)
         } else if dark {
@@ -1292,102 +1304,103 @@ impl NativeUi {
         }
         #[cfg(target_os = "windows")]
         if let Some((perm_id, origin, kind)) = view.pending_permission {
-            let bar = egui::Panel::top("permission_bar")
-                .exact_size(36.0)
-                .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.strong(format!("{origin} asks to use {}", kind.label()));
-                        if ui.button("Allow").clicked() {
-                            actions.push(Action::AnswerPermission {
-                                id: perm_id.clone(),
-                                allow: true,
-                                remember: true,
-                            });
-                        }
-                        if ui.button("Allow once").clicked() {
-                            actions.push(Action::AnswerPermission {
-                                id: perm_id.clone(),
-                                allow: true,
-                                remember: false,
-                            });
-                        }
-                        if ui.button("Block").clicked() {
-                            actions.push(Action::AnswerPermission {
-                                id: perm_id.clone(),
-                                allow: false,
-                                remember: true,
-                            });
-                        }
-                    });
+            let bounds = ctx.content_rect();
+            let bar_width = (bounds.width() - 16.0).clamp(1.0, 620.0);
+            egui::Area::new(egui::Id::unique("permission_prompt"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(bounds.left() + 8.0, bottom + 6.0))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.set_width((bar_width - 20.0).max(1.0));
+                            let permission_label =
+                                format!("{origin} asks to use {}", kind.label());
+                            let mut draw_buttons = |ui: &mut Ui| {
+                                if ui.button("Allow").clicked() {
+                                    actions.push(Action::AnswerPermission {
+                                        id: perm_id.clone(),
+                                        allow: true,
+                                        remember: true,
+                                    });
+                                }
+                                if ui.button("Allow once").clicked() {
+                                    actions.push(Action::AnswerPermission {
+                                        id: perm_id.clone(),
+                                        allow: true,
+                                        remember: false,
+                                    });
+                                }
+                                if ui.button("Block").clicked() {
+                                    actions.push(Action::AnswerPermission {
+                                        id: perm_id.clone(),
+                                        allow: false,
+                                        remember: true,
+                                    });
+                                }
+                            };
+                            if bar_width < 460.0 {
+                                ui.vertical_centered(|ui| {
+                                    ui.strong(permission_label);
+                                    ui.horizontal_wrapped(|ui| draw_buttons(ui));
+                                });
+                            } else {
+                                ui.horizontal_centered(|ui| {
+                                    ui.strong(permission_label);
+                                    draw_buttons(ui);
+                                });
+                            }
+                        });
                 });
-            bottom = f32::max(bottom, bar.response.rect.bottom());
         }
         if self.find_open {
-            let bar = egui::Panel::top("find_bar")
-                .exact_size(36.0)
-                .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.label("Find:");
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.find_text)
-                                .desired_width(220.0)
-                                .hint_text("Find in page"),
-                        );
-                        if self.find_focus {
-                            edit.request_focus();
-                            self.find_focus = false;
-                        }
-                        if edit.changed() {
-                            actions.push(Action::FindInPage(self.find_text.clone()));
-                        }
-                        if enter_submitted(&edit) {
-                            let forward = !ctx.input(|i| i.modifiers.shift);
-                            actions.push(Action::FindStep(forward));
-                        }
-                        if ui.button("Previous").clicked() {
-                            actions.push(Action::FindStep(false));
-                        }
-                        if ui.button("Next").clicked() {
-                            actions.push(Action::FindStep(true));
-                        }
-                        if ui.button("Close").clicked()
-                            || (edit.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
-                        {
-                            actions.push(Action::FindClose);
-                        }
-                    });
+            let bounds = ctx.content_rect();
+            let find_width = (bounds.width() - 12.0).clamp(1.0, 440.0);
+            let left = (bounds.right() - find_width - 6.0).max(bounds.left() + 6.0);
+            let top = bottom + 6.0 + if view.pending_permission.is_some() { 48.0 } else { 0.0 };
+            egui::Area::new(egui::Id::unique("find_prompt"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(left, top))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(find_width - 16.0);
+                            ui.horizontal_centered(|ui| {
+                                ui.label("Find:");
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut self.find_text)
+                                        .desired_width(150.0)
+                                        .hint_text("Find in page"),
+                                );
+                                if self.find_focus {
+                                    edit.request_focus();
+                                    self.find_focus = false;
+                                }
+                                if edit.changed() {
+                                    actions.push(Action::FindInPage(self.find_text.clone()));
+                                }
+                                if enter_submitted(&edit) {
+                                    let forward = !ctx.input(|i| i.modifiers.shift);
+                                    actions.push(Action::FindStep(forward));
+                                }
+                                if ui.button("Previous").clicked() {
+                                    actions.push(Action::FindStep(false));
+                                }
+                                if ui.button("Next").clicked() {
+                                    actions.push(Action::FindStep(true));
+                                }
+                                if ui.button("Close").clicked()
+                                    || (edit.has_focus()
+                                        && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
+                                {
+                                    actions.push(Action::FindClose);
+                                }
+                            });
+                        });
                 });
-            bottom = f32::max(bottom, bar.response.rect.bottom());
-        }
-        let floating_panel = self.panel.is_some() && !is_web_url(&active.url);
-        if self.panel.is_some() && !floating_panel {
-            let limit = match self.panel {
-                Some(Panel::Menu) => 560.0,
-                Some(Panel::Profile) => 360.0,
-                Some(Panel::Downloads) => 360.0,
-                _ => 320.0,
-            };
-            let height = (ctx.content_rect().height() - bottom - 12.0).clamp(60.0, limit);
-            let panel = egui::Panel::top("controls")
-                .exact_size(height)
-                .show(ui, |ui| {
-                    let bounds = ui.max_rect().shrink(6.0);
-                    let panel_width = self.panel_width().min(bounds.width());
-                    let right = self.panel_aligns_right();
-                    let left = if right {
-                        bounds.right() - panel_width
-                    } else {
-                        bounds.left()
-                    };
-                    let rect = egui::Rect::from_min_size(
-                        egui::pos2(left, bounds.top()),
-                        vec2(panel_width, bounds.height()),
-                    );
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                        self.draw_popup(ui, &view, &mut actions, panel_width, bounds.height());
-                    });
-                });
-            bottom = f32::max(bottom, panel.response.rect.bottom());
         }
         egui::CentralPanel::default().show(ui, |ui| {
             if active.url == "nexora://home" && view.reader.is_none() && !view.private {
@@ -1475,7 +1488,7 @@ impl NativeUi {
                 self.draw_page(ui, &active.url, &view, &mut actions);
             }
         });
-        if floating_panel && self.panel.is_some() {
+        if self.panel.is_some() {
             let bounds = ctx.content_rect();
             let panel_width = self.panel_width().min((width - 12.0).max(1.0));
             let left = if self.panel_aligns_right() {
@@ -1484,7 +1497,9 @@ impl NativeUi {
                 bounds.left() + (width * 0.12).min(100.0)
             };
             let left = left.min((bounds.right() - panel_width - 6.0).max(bounds.left()));
-            let available_height = (bounds.bottom() - bottom - 12.0).max(24.0);
+            let top = (bottom + 6.0 + if view.pending_permission.is_some() { 48.0 } else { 0.0 })
+                .min(bounds.bottom() - 24.0);
+            let available_height = (bounds.bottom() - top - 12.0).max(24.0);
             egui::Area::new(egui::Id::unique((
                 "internal_popup",
                 self.panel.as_ref().map(std::mem::discriminant),
@@ -1493,7 +1508,7 @@ impl NativeUi {
             .movable(false)
             .fade_in(false)
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(left, bottom + 6.0))
+            .fixed_pos(egui::pos2(left, top))
             .show(ctx, |ui| {
                 self.draw_popup(ui, &view, &mut actions, panel_width, available_height);
             });
@@ -1643,6 +1658,7 @@ impl NativeUi {
                     Panel::BookmarkBarItem(_) => "Bookmark options",
                     Panel::BookmarkBarOverflow => "More bookmarks",
                     Panel::Downloads => "Downloads",
+                    Panel::ConfirmDownload(_) => "Open downloaded file?",
                     Panel::ClearData => "Delete browsing data",
                     Panel::ProfileName(true) => "New profile",
                     Panel::ProfileName(false) => "Edit profile",
@@ -2212,6 +2228,23 @@ impl NativeUi {
                     self.close_panel();
                 }
             }
+            Panel::ConfirmDownload(path) => {
+                let filename = std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("This file");
+                ui.strong("This file can run code on your device.");
+                ui.label(format!("Only open it if you trust its source.\n{filename}"));
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.close_panel();
+                    }
+                    if ui.button("Open anyway").clicked() {
+                        actions.push(Action::ConfirmOpenDownload(path.clone()));
+                        self.close_panel();
+                    }
+                });
+            }
             Panel::Suggestions => {
                 let items = self.collect_suggestions(view);
                 for (idx, (label, target, tab_id)) in items.iter().enumerate() {
@@ -2721,7 +2754,11 @@ impl NativeUi {
                                             } else if ui
                                                 .add_sized(
                                                     vec2(tile, 32.0),
-                                                    egui::Button::new("Add shortcut")
+                                                egui::Button::new(
+                                                    RichText::new("Add shortcut")
+                                                        .color(Color32::WHITE),
+                                                )
+                                                        .fill(Color32::from_black_alpha(112))
                                                         .corner_radius(16.0),
                                                 )
                                                 .clicked()
@@ -2739,7 +2776,11 @@ impl NativeUi {
                                     ui.add_space(20.0);
                                     if ui
                                         .add(
-                                            egui::Button::new("Customize appearance")
+                                            egui::Button::new(
+                                                RichText::new("Customize appearance")
+                                                    .color(Color32::WHITE),
+                                            )
+                                                .fill(Color32::from_black_alpha(112))
                                                 .corner_radius(14.0),
                                         )
                                         .clicked()
@@ -3742,11 +3783,14 @@ impl NativeUi {
                             ui.horizontal(|ui| {
                                 ui.label(label);
                                 egui::ComboBox::from_id_salt(key)
-                                    .selected_text(&value)
+                                    .selected_text(setting_display_value(key, &value))
                                     .show_ui(ui, |ui| {
                                         for option in options {
                                             if ui
-                                                .selectable_label(value == *option, *option)
+                                                .selectable_label(
+                                                    value == *option,
+                                                    setting_display_value(key, option),
+                                                )
                                                 .clicked()
                                                 && value != *option
                                             {
@@ -4129,6 +4173,26 @@ fn accent_color(name: &str) -> Color32 {
     }
 }
 
+fn setting_display_value(key: &str, value: &str) -> String {
+    match (key, value) {
+        ("theme", "system") => "Follow system theme".into(),
+        ("theme", "light") => "Light".into(),
+        ("theme", "dark") => "Dark".into(),
+        ("accent", "blue") => "Blue".into(),
+        ("accent", "teal") => "Teal".into(),
+        ("accent", "green") => "Green".into(),
+        ("accent", "olive") => "Olive".into(),
+        ("accent", "amber") => "Amber".into(),
+        ("accent", "orange") => "Orange".into(),
+        ("accent", "red") => "Red".into(),
+        ("accent", "rose") => "Rose".into(),
+        ("accent", "purple") => "Purple".into(),
+        ("accent", "indigo") => "Indigo".into(),
+        ("default_zoom", _) => format!("{value}%"),
+        _ => value.to_owned(),
+    }
+}
+
 struct IconButton(Icon);
 
 fn icon_button(icon: Icon) -> IconButton {
@@ -4367,5 +4431,16 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         assert!(submitted);
+    }
+
+    #[test]
+    fn settings_values_use_readable_labels() {
+        assert_eq!(
+            setting_display_value("theme", "system"),
+            "Follow system theme"
+        );
+        assert_eq!(setting_display_value("theme", "dark"), "Dark");
+        assert_eq!(setting_display_value("accent", "blue"), "Blue");
+        assert_eq!(setting_display_value("default_zoom", "125"), "125%");
     }
 }
