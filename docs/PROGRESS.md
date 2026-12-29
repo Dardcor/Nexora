@@ -60,7 +60,8 @@ Validation:
 - The token-aware comment scanner passed 3 tests and scanned `src`, `android/native/src`, `ios/native/src`, `tools`, and `build.rs` without finding Rust comments.
 - `target/release/nexora.exe --smoke-test` with the main menu open: passed. Captured [`smoke-1280x672-menu.png`](smoke-1280x672-menu.png) at 1280×672, matching the logical dimensions recorded for the Chrome baseline. It shows the menu floating above the new tab page without pushing the page down.
 - The smoke screenshot contains the new tab page rather than a live WebView page. Popup positioning over third-party web content, multi-DPI behavior, IME, and multimonitor behavior remain unverified.
-- GitHub Actions run 36 exposed one non-Windows code path that still read the Windows-only permission field. Replaced that read with the cross-platform `pending_permission_space` method. Local Windows validation now passes; the next CI run must confirm Linux and both macOS targets.
+- GitHub Actions run 36 exposed one non-Windows code path that still read the Windows-only permission field. Replaced that read with the cross-platform `pending_permission_space` method.
+- GitHub Actions run 37 exposed two Windows-only download-origin helpers as dead code on Linux. Restricted those helpers and their URL import to Windows builds and tests. Local Windows validation passed after the fix; run 38 must confirm Linux, both macOS targets, Android, and Windows.
 
 Open work in Stage 1:
 

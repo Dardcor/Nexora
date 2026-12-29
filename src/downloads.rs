@@ -1,5 +1,6 @@
 use nexora::vault::NexoraDatabase;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "windows", test))]
 use url::Url;
 
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
@@ -18,6 +19,7 @@ pub fn is_potentially_executable(path: &Path) -> bool {
         })
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub fn zone_identifier_contents(download_url: &str, source_page: &str) -> String {
     let mut contents = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
     if let Some(origin) = web_origin(download_url, true) {
@@ -29,6 +31,7 @@ pub fn zone_identifier_contents(download_url: &str, source_page: &str) -> String
     contents
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn web_origin(value: &str, allow_blob: bool) -> Option<String> {
     let url = Url::parse(value).ok()?;
     if !matches!(url.scheme(), "http" | "https") && !(allow_blob && url.scheme() == "blob") {

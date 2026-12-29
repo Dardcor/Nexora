@@ -130,8 +130,9 @@ The source review found no Rust, Java, Swift, C header, XML, Python, or shell li
 | Path | Lines | Read range | Purpose and review notes |
 |---|---:|---|---|
 | `README.md` | 70 | 1–70 | Re-read the release and platform section; added a link to the release platform matrix. |
-| `docs/PROGRESS.md` | 79 | 1–79 | Recorded the Linux/macOS CI regression, current published asset gap, and iOS signing boundary. |
+| `docs/PROGRESS.md` | 80 | 1–80 | Recorded the Linux/macOS CI regressions, current published asset gap, and iOS signing boundary. |
 | `docs/RELEASE_PLATFORMS.md` | 45 | 1–45 | New observed-release inventory, supplemental package matrix, and platform support boundary. |
 | `src/native_ui.rs` | 4462 | 206–220, 1360–1390 | Replaced an unguarded Windows-only permission field read with the existing cfg-aware layout helper. |
+| `src/downloads.rs` | 202 | 1–55 | Limited Windows Zone.Identifier content helpers to Windows builds and test builds after Linux CI reported dead-code warnings. |
 
-The GitHub Releases API for `v0.1.0` returned five install assets. The supplemental package workflow defines additional Windows, Linux, macOS, Android, and development-only iOS outputs, but they are not attached to the published release. The iOS limitation is supported by Apple's distribution documentation: registered-device IPA distribution requires signing and provisioning, while general beta/public distribution uses TestFlight or App Store Connect.
+The GitHub Releases API for `v0.1.0` returned five install assets. The supplemental package workflow defines additional Windows, Linux, macOS, Android, and development-only iOS outputs, but they are not attached to the published release. The iOS limitation is supported by Apple's distribution documentation: registered-device IPA distribution requires signing and provisioning, while general beta/public distribution uses TestFlight or App Store Connect. GitHub Actions run 37 found two Linux dead-code errors in `src/downloads.rs`; the local cfg fix is ready for run 38 verification.
