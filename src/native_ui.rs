@@ -209,6 +209,23 @@ pub struct BrowserView<'a> {
     pub extension_busy: bool,
 }
 
+impl BrowserView<'_> {
+    fn pending_permission_space(&self) -> f32 {
+        #[cfg(target_os = "windows")]
+        {
+            if self.pending_permission.is_some() {
+                48.0
+            } else {
+                0.0
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0.0
+        }
+    }
+}
+
 impl NativeUi {
     fn tab_icon(&mut self, ctx: &Context, id: &str, data: &str) -> Option<egui::TextureId> {
         if data.is_empty() {
@@ -1497,8 +1514,7 @@ impl NativeUi {
                 bounds.left() + (width * 0.12).min(100.0)
             };
             let left = left.min((bounds.right() - panel_width - 6.0).max(bounds.left()));
-            let top = (bottom + 6.0 + if view.pending_permission.is_some() { 48.0 } else { 0.0 })
-                .min(bounds.bottom() - 24.0);
+            let top = (bottom + 6.0 + view.pending_permission_space()).min(bounds.bottom() - 24.0);
             let available_height = (bounds.bottom() - top - 12.0).max(24.0);
             egui::Area::new(egui::Id::unique((
                 "internal_popup",
