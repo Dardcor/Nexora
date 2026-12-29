@@ -72,7 +72,7 @@ Open work in Stage 1:
 
 ## Release platform audit
 
-The published `v0.1.0` release currently has five assets: Windows x64 EXE, Debian x64 package, Intel and Apple Silicon DMGs, and an Android APK for ARM64 and x86_64. The repository has a separate supplemental workflow that can add Windows ARM64 and setup installers, Debian ARM64, Fedora x64 and ARM64 RPMs, a universal macOS DMG, a four-ABI Android APK, and an unsigned iOS development IPA. The first supplemental dispatch stopped in `prepare` because the historical tag does not contain the newer comment scanner. The workflow fix is ready; a successful rerun is still needed before those packages are attached to the release.
+The published `v0.1.0` release currently has five assets: Windows x64 EXE, Debian x64 package, Intel and Apple Silicon DMGs, and an Android APK for ARM64 and x86_64. The repository has a separate supplemental workflow that can add Windows ARM64 and setup installers, Debian ARM64, Fedora x64 and ARM64 RPMs, a universal macOS DMG, a four-ABI Android APK, and an unsigned iOS development IPA. The historical-tag scanner issue is fixed. The next run exposed a mismatch between tag-era AGP and current Gradle; the workflow now copies the current Android settings file with the current app build file before assembling the universal APK.
 
 The unsigned iOS IPA is not a public install package. An installable iOS/iPadOS build needs Apple signing and provisioning; ad hoc distribution is restricted to registered devices, while broad distribution uses App Store Connect or TestFlight. The release matrix is documented in [`RELEASE_PLATFORMS.md`](RELEASE_PLATFORMS.md).
 
