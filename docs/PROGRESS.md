@@ -61,7 +61,8 @@ Validation:
 - `target/release/nexora.exe --smoke-test` with the main menu open: passed. Captured [`smoke-1280x672-menu.png`](smoke-1280x672-menu.png) at 1280×672, matching the logical dimensions recorded for the Chrome baseline. It shows the menu floating above the new tab page without pushing the page down.
 - The smoke screenshot contains the new tab page rather than a live WebView page. Popup positioning over third-party web content, multi-DPI behavior, IME, and multimonitor behavior remain unverified.
 - GitHub Actions run 36 exposed one non-Windows code path that still read the Windows-only permission field. Replaced that read with the cross-platform `pending_permission_space` method.
-- GitHub Actions run 37 exposed two Windows-only download-origin helpers as dead code on Linux. Restricted those helpers and their URL import to Windows builds and tests. Local Windows validation passed after the fix; run 38 must confirm Linux, both macOS targets, Android, and Windows.
+- GitHub Actions run 37 exposed two Windows-only download-origin helpers as dead code on Linux. Restricted those helpers and their URL import to Windows builds and tests. Local Windows validation passed after the fix; run 38 later passed Linux, both macOS targets, Android, and Windows.
+- GitHub Actions run 38 passed all source, Android, Windows, Linux, and macOS checks. The supplemental v0.1.0 dispatch then exposed that the historical tag does not contain the comment scanner added later. The workflow now checks out its own current revision separately and applies that scanner to the tagged source before packaging.
 
 Open work in Stage 1:
 
@@ -71,7 +72,7 @@ Open work in Stage 1:
 
 ## Release platform audit
 
-The published `v0.1.0` release currently has five assets: Windows x64 EXE, Debian x64 package, Intel and Apple Silicon DMGs, and an Android APK for ARM64 and x86_64. The repository has a separate supplemental workflow that can add Windows ARM64 and setup installers, Debian ARM64, Fedora x64 and ARM64 RPMs, a universal macOS DMG, a four-ABI Android APK, and an unsigned iOS development IPA. Those assets are not present in the published release yet.
+The published `v0.1.0` release currently has five assets: Windows x64 EXE, Debian x64 package, Intel and Apple Silicon DMGs, and an Android APK for ARM64 and x86_64. The repository has a separate supplemental workflow that can add Windows ARM64 and setup installers, Debian ARM64, Fedora x64 and ARM64 RPMs, a universal macOS DMG, a four-ABI Android APK, and an unsigned iOS development IPA. The first supplemental dispatch stopped in `prepare` because the historical tag does not contain the newer comment scanner. The workflow fix is ready; a successful rerun is still needed before those packages are attached to the release.
 
 The unsigned iOS IPA is not a public install package. An installable iOS/iPadOS build needs Apple signing and provisioning; ad hoc distribution is restricted to registered devices, while broad distribution uses App Store Connect or TestFlight. The release matrix is documented in [`RELEASE_PLATFORMS.md`](RELEASE_PLATFORMS.md).
 

@@ -50,17 +50,22 @@ jobs:
         run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
+          path: workflow
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
           ref: ${{ inputs.tag }}
           path: source
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Check Rust source comments
-        working-directory: source
+        working-directory: workflow
         run: |
           rustc --edition=2021 --test tools/check_rust_comments.rs -o "$RUNNER_TEMP/check-rust-comments-tests"
           "$RUNNER_TEMP/check-rust-comments-tests"
           rustc --edition=2021 tools/check_rust_comments.rs -o "$RUNNER_TEMP/check-rust-comments"
-          "$RUNNER_TEMP/check-rust-comments" src android/native/src ios/native/src tools build.rs
+          "$RUNNER_TEMP/check-rust-comments" ../source/src ../source/android/native/src ../source/ios/native/src ../source/tools ../source/build.rs
       - name: Verify published release and source version
         id: source
         run: |
