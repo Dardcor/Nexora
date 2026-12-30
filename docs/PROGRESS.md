@@ -79,3 +79,20 @@ The unsigned iOS IPA is not a public install package. An installable iOS/iPadOS 
 ## Later stages
 
 Stages 2–7 remain open: architecture and UI/database boundary, visual and responsive comparison, menu/settings coverage, browser workflows, security review, and measured performance/distribution. No Chrome parity or performance target is claimed until evidence is recorded. The system WebView engine and lack of Chrome/Google cloud services remain architectural boundaries.
+
+## Current implementation update — 2026-12-30
+
+The current Windows pass addressed the site-settings placement defect and the native popup interaction path. The site-settings area now takes its horizontal position from the site identity control in the address bar. Permission rows wrap when the viewport cannot fit all controls on one line. The pre-fix narrow-window capture is [`p0-site-panel-before.png`](p0-site-panel-before.png); it records the clipped, right-aligned state that the regression check covers.
+
+Other working-tree changes in this pass add a Windows-owned foreground surface for menus and popovers, dismiss panels on Escape and outside/page focus, make responsive controls wrap, keep the active tab in view, update history deletion to target one visit, and preserve the current window's stored profile when the default profile changes. These changes are local working-tree edits; release state has not been changed.
+
+Validation on Windows, 2026-12-30:
+
+- `cargo fmt --check`: passed.
+- `cargo test --locked`: passed, 49 library tests and 14 desktop tests.
+- `cargo clippy --all-targets --locked -- -D warnings`: passed.
+- `cargo build --locked`: passed.
+- Comment-checker tests: 3 passed; the checker scanned `src`, `android/native/src`, `ios/native/src`, `tools`, and `build.rs` without reporting Rust comments.
+- `native_ui::tests::menu_fits_responsive_windows`: passed for menu and Windows site settings at 360×480, 500×600, 800×600, 1280×720, 1920×1080, and 2560×1440; 100%, 125%, 150%, and 200% scale; and 1, 10, 26, 50, and 100 tabs. It verifies panel bounds and the site panel's relationship to its toolbar anchor.
+
+The responsive geometry test does not prove visual parity with Chrome. Matching screenshots, keyboard focus and IME, monitor transitions, actual high-DPI hardware, other desktop OSs, Android/iOS builds, and memory measurements remain unverified. Windows UI interaction was not recorded as a post-fix screenshot, so the pre-fix image is evidence of the reproduced bug, not evidence of a pixel-identical final design.

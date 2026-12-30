@@ -98,6 +98,8 @@ pub enum BrowserAction {
     FindStep(bool),
     FindClose,
     #[cfg(target_os = "windows")]
+    DismissPanel(String),
+    #[cfg(target_os = "windows")]
     ToggleReader,
     #[cfg(target_os = "windows")]
     ReaderReady {

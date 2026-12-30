@@ -3,7 +3,10 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use nexora::security::{NexoraSecurityManager, PermissionKind, PermissionState};
 use nexora::vault::NexoraDatabase;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tao::event_loop::EventLoopProxy;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
@@ -36,6 +39,58 @@ use windows::{
     },
 };
 use wry::{WebView, WebViewExtWindows};
+
+pub fn show_overlay(
+    window: &tao::window::Window,
+    origin: tao::dpi::PhysicalPosition<i32>,
+    size: tao::dpi::PhysicalSize<u32>,
+    scale: f32,
+    overlays: &[egui::Rect],
+) -> windows::core::Result<()> {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::{
+        Foundation::HWND,
+        Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_ERROR, RGN_OR},
+        UI::WindowsAndMessaging::{SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW},
+    };
+    let hwnd = HWND(window.hwnd() as _);
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_invalid() {
+            return Err(windows::core::Error::from_thread());
+        }
+        for rect in overlays {
+            let piece = CreateRectRgn(
+                (rect.left() * scale).floor() as i32,
+                (rect.top() * scale).floor() as i32,
+                (rect.right() * scale).ceil() as i32,
+                (rect.bottom() * scale).ceil() as i32,
+            );
+            let valid = !piece.is_invalid()
+                && CombineRgn(Some(region), Some(region), Some(piece), RGN_OR) != RGN_ERROR;
+            if !piece.is_invalid() {
+                let _ = DeleteObject(piece.into());
+            }
+            if !valid {
+                let _ = DeleteObject(region.into());
+                return Err(windows::core::Error::from_thread());
+            }
+        }
+        if SetWindowRgn(hwnd, Some(region), false) == 0 {
+            let _ = DeleteObject(region.into());
+            return Err(windows::core::Error::from_thread());
+        }
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            origin.x,
+            origin.y,
+            size.width as i32,
+            size.height as i32,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    }
+}
 
 pub fn disable_engine_autofill(view: &WebView) -> windows::core::Result<()> {
     unsafe {
@@ -269,6 +324,7 @@ pub fn watch_navigation(
     view: &WebView,
     tab_id: &str,
     proxy: EventLoopProxy<BrowserAction>,
+    panel_open: Arc<AtomicBool>,
 ) -> windows::core::Result<()> {
     let core = unsafe { view.controller().CoreWebView2()? };
     let history_id = tab_id.to_owned();
@@ -278,7 +334,39 @@ pub fn watch_navigation(
     let end_id = start_id.clone();
     let start_proxy = proxy.clone();
     let end_proxy = proxy.clone();
+    let focus_id = tab_id.to_owned();
+    let focus_proxy = proxy.clone();
+    let escape_id = tab_id.to_owned();
+    let escape_proxy = proxy.clone();
+    let controller = view.controller();
     unsafe {
+        controller.add_GotFocus(
+            &webview2_com::FocusChangedEventHandler::create(Box::new(move |_, _| {
+                let _ = focus_proxy.send_event(BrowserAction::DismissPanel(focus_id.clone()));
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+        controller.add_AcceleratorKeyPressed(
+            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    let mut key = 0;
+                    args.KeyEventKind(&mut kind)?;
+                    args.VirtualKey(&mut key)?;
+                    if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && key == 0x1b
+                        && panel_open.swap(false, Ordering::AcqRel)
+                    {
+                        args.SetHandled(true)?;
+                        let _ =
+                            escape_proxy.send_event(BrowserAction::DismissPanel(escape_id.clone()));
+                    }
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
         core.add_NavigationStarting(
             &webview2_com::NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {

@@ -12,6 +12,10 @@ use nexora::{
 };
 #[cfg(target_os = "windows")]
 use std::collections::HashSet;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::Arc;
 use std::{
     collections::HashMap,
     error::Error,
@@ -30,6 +34,12 @@ use tao::{
 use wry::{Rect, WebContext, WebView};
 
 const MAX_CAPTURED_PAGE_BYTES: usize = 16 * 1024 * 1024;
+
+pub struct BrowserWindows {
+    pub window: Window,
+    #[cfg(target_os = "windows")]
+    pub overlay: Window,
+}
 
 fn decode_script_string(result: &str) -> Option<String> {
     serde_json::from_str(result).ok()
@@ -54,6 +64,8 @@ pub struct Browser {
     histories: HashMap<String, PageHistory>,
     #[cfg(target_os = "windows")]
     nav_states: HashMap<String, (bool, bool)>,
+    #[cfg(target_os = "windows")]
+    panel_open: Arc<AtomicBool>,
     audio: HashMap<String, (bool, bool)>,
     #[cfg(target_os = "windows")]
     loading: HashMap<String, u64>,
@@ -70,6 +82,7 @@ pub struct Browser {
     closed: Vec<String>,
     bounds: Rect,
     layout: (u32, u32, u32),
+
     shown: Option<String>,
     fullscreen: bool,
     html_fullscreen: bool,
@@ -109,7 +122,7 @@ pub struct Browser {
 
 impl Browser {
     pub fn new(
-        window: Window,
+        windows: BrowserWindows,
         proxy: EventLoopProxy<Action>,
         private: bool,
         saves_session: bool,
@@ -117,6 +130,10 @@ impl Browser {
         requested_profile: Option<String>,
         launch_url: Option<String>,
     ) -> Result<Self, Box<dyn Error>> {
+        #[cfg(target_os = "windows")]
+        let BrowserWindows { window, overlay } = windows;
+        #[cfg(not(target_os = "windows"))]
+        let window = windows.window;
         let app = NexoraApp::new_for_profile(private, data_dir, requested_profile.as_deref())?;
         window.set_theme(theme_preference(&app.db.get_setting("theme", "system")));
         let profile = app
@@ -165,7 +182,13 @@ impl Browser {
         let contexts = desktop::browsing_context(&app.db, &profile, private);
         let suggestions = (!private)
             .then(|| desktop::suggestion_worker(std::sync::Arc::clone(&app.db), proxy.clone()));
-        let graphics = NativeGraphics::new(&window)?;
+        #[cfg(target_os = "windows")]
+        let panel_open = Arc::new(AtomicBool::new(false));
+        let graphics = NativeGraphics::new(
+            &window,
+            #[cfg(target_os = "windows")]
+            overlay,
+        )?;
         let mut browser = Self {
             window,
             graphics,
@@ -177,6 +200,8 @@ impl Browser {
             histories,
             #[cfg(target_os = "windows")]
             nav_states: HashMap::new(),
+            #[cfg(target_os = "windows")]
+            panel_open,
             audio: HashMap::new(),
             #[cfg(target_os = "windows")]
             loading: HashMap::new(),
@@ -193,6 +218,7 @@ impl Browser {
             closed: Vec::new(),
             bounds: Rect::default(),
             layout: (0, 0, 0),
+
             shown: None,
             fullscreen: false,
             html_fullscreen: false,
@@ -305,7 +331,41 @@ impl Browser {
         self.layout = (0, 0, 0);
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn overlay_event(&mut self, event: &WindowEvent<'_>) {
+        if matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::ModifiersChanged(_)
+                | WindowEvent::Focused(_)
+        ) {
+            self.input(event);
+            self.window.request_redraw();
+        }
+    }
+
     pub fn input(&mut self, event: &WindowEvent<'_>) {
+        #[cfg(target_os = "windows")]
+        if matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: tao::event::ElementState::Pressed,
+                ..
+            }
+        ) && !self.ui.overlays.is_empty()
+            && !self
+                .ui
+                .overlays
+                .iter()
+                .any(|rect| rect.contains(self.graphics.pointer()))
+        {
+            self.ui.close_panel();
+            self.panel_open.store(false, Ordering::Release);
+        }
         if let WindowEvent::ModifiersChanged(modifiers) = event {
             self.modifiers = *modifiers;
         }
@@ -390,6 +450,7 @@ impl Browser {
         };
         #[cfg(not(target_os = "windows"))]
         let (back, forward) = directions;
+        let had_overlay = !self.ui.overlays.is_empty();
         let mut height = 0.0;
         let mut actions = Vec::new();
         #[cfg(target_os = "windows")]
@@ -426,9 +487,18 @@ impl Browser {
                 #[cfg(target_os = "windows")]
                 extension_busy: self.extension_busy,
             };
-            self.graphics.draw(|ctx| {
-                (height, actions) = ui.draw(ctx, view);
-            })?
+            #[cfg(target_os = "windows")]
+            let panel_open = Arc::clone(&self.panel_open);
+            self.graphics.draw(
+                #[cfg(target_os = "windows")]
+                &self.window,
+                |ctx| {
+                    (height, actions) = ui.draw(ctx, view);
+                    #[cfg(target_os = "windows")]
+                    panel_open.store(!ui.overlays.is_empty(), Ordering::Release);
+                    ui.overlays.clone()
+                },
+            )?
         };
         #[cfg(target_os = "windows")]
         if !self.ui.extensions_open() && !self.extension_busy {
@@ -450,17 +520,23 @@ impl Browser {
         }
         .min(size.height);
         let layout = (size.width, size.height, toolbar);
-        if self.layout != layout {
+        let resized = self.layout != layout;
+        if resized {
             self.layout = layout;
             self.bounds = Rect {
                 position: PhysicalPosition::new(0, toolbar as i32).into(),
                 size: PhysicalSize::new(size.width, size.height.saturating_sub(toolbar)).into(),
             };
-            for view in self.views.values() {
+            if let Some(view) = self.shown.as_ref().and_then(|id| self.views.get(id)) {
                 let _ = view.set_bounds(self.bounds);
             }
         }
         self.sync_view();
+        if !had_overlay && !self.ui.overlays.is_empty() {
+            if let Some(view) = self.shown.as_ref().and_then(|id| self.views.get(id)) {
+                let _ = view.focus_parent();
+            }
+        }
         let changed = !actions.is_empty();
         for action in actions {
             if self.handle(action) {
@@ -535,6 +611,8 @@ impl Browser {
                     proxy: self.proxy.clone(),
                     security: self.app.security.clone(),
                     db: self.app.db.clone(),
+                    #[cfg(target_os = "windows")]
+                    panel_open: Arc::clone(&self.panel_open),
                 },
             );
             match created {
@@ -570,6 +648,7 @@ impl Browser {
                 let _ = view.set_bounds(self.bounds);
                 let _ = view.set_visible(true);
             }
+
             self.shown = target;
         }
         for tab in self.tabs.records() {
@@ -1274,6 +1353,13 @@ impl Browser {
                     }
                 }
             }
+            #[cfg(target_os = "windows")]
+            Action::DismissPanel(id) => {
+                if self.shown.as_ref() == Some(&id) {
+                    self.ui.close_panel();
+                    self.panel_open.store(false, Ordering::Release);
+                }
+            }
             Action::FindClose => {
                 let id = self.active();
                 self.ui.hide_find();
@@ -1453,10 +1539,14 @@ impl Browser {
                 let _ = self.app.db.delete_bookmark_folder(&folder);
             }
             Action::DeleteHistory(id) => {
-                let _ = self.app.db.delete_history_item(id);
+                if self.app.db.delete_history_item(id).is_err() {
+                    self.ui.notify("Could not delete this visit.");
+                }
             }
             Action::DeleteHistoryBatch(ids) => {
-                let _ = self.app.db.delete_history_urls(&ids);
+                if self.app.db.delete_visits(&ids).is_err() {
+                    self.ui.notify("Could not delete selected visits.");
+                }
             }
             Action::ClearData {
                 hours,
@@ -1608,11 +1698,10 @@ impl Browser {
                     self.save();
                     #[cfg(target_os = "windows")]
                     self.flush_blocks();
-                    if self.app.db.switch_profile(&id).is_ok()
-                        && !window::spawn_browser_process(None, Some(&id))
-                    {
-                        let _ = self.app.db.switch_profile(&self.profile);
+                    if !window::spawn_browser_process(None, Some(&id)) {
                         self.ui.notify("Could not open the profile.");
+                    } else if self.app.db.set_default_profile(&id).is_err() {
+                        self.ui.notify("Could not save the default profile.");
                     }
                 }
             }

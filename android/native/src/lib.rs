@@ -122,9 +122,7 @@ impl Browser {
                 return Ok(json!({"items":self.db.get_bookmarks().map_err(|_| DB_ERROR)?}))
             }
             "history" => {
-                return Ok(
-                    json!({"items":self.db.query_history(value, 250).map_err(|_| DB_ERROR)?}),
-                )
+                return Ok(json!({"items":self.db.visits(value, 250).map_err(|_| DB_ERROR)?}))
             }
             "clear_history" => {
                 self.db.clear_history().map_err(|_| DB_ERROR)?;

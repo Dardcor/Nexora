@@ -4,6 +4,8 @@ use nexora::{
     security::NexoraSecurityManager,
     vault::NexoraDatabase,
 };
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicBool;
 use std::{error::Error, sync::Arc};
 use tao::{event_loop::EventLoopProxy, window::Window};
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
@@ -26,6 +28,8 @@ pub struct Services {
     pub proxy: EventLoopProxy<BrowserAction>,
     pub security: Arc<NexoraSecurityManager>,
     pub db: Arc<NexoraDatabase>,
+    #[cfg(target_os = "windows")]
+    pub panel_open: Arc<AtomicBool>,
 }
 
 pub fn storage_view(
@@ -88,6 +92,8 @@ pub fn create(
         proxy,
         security,
         db,
+        #[cfg(target_os = "windows")]
+        panel_open,
     } = services;
     if !is_web_url(url) {
         return Err("Unsupported web address".into());
@@ -261,7 +267,7 @@ pub fn create(
             &view,
             !private && db.get_setting("online_reputation", "false") == "true",
         )?;
-        crate::native_windows::watch_navigation(&view, id, proxy.clone())?;
+        crate::native_windows::watch_navigation(&view, id, proxy.clone(), panel_open)?;
         crate::native_windows::watch_shortcuts(&view, id, proxy.clone())?;
         crate::native_windows::watch_media(&view, id, proxy.clone());
         crate::native_windows::watch_fullscreen(&view, proxy.clone());

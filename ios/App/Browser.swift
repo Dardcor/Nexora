@@ -5,7 +5,8 @@ import WebKit
 struct SavedPage: Decodable, Identifiable {
     let url: String
     let title: String
-    var id: String { url }
+    private(set) var id = UUID()
+    private enum CodingKeys: String, CodingKey { case url, title }
 }
 
 private struct SavedTab: Codable {

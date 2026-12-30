@@ -23,18 +23,18 @@ Reference browser: Google Chrome `159.0.8154.113`, installed on the Windows 11 l
 | Omnibox shape, placement, and focus | Address/search bar combines URL display, search, and edit behavior | Sebagian | `src/native_ui.rs`; current bar is custom egui UI, not Chrome UI. Pixel parity is unmeasured. |
 | Omnibox suggestions | Suggestions combine local history, bookmarks, and search completion | Sebagian | `src/vault/db.rs`, `src/native_ui.rs`; current result limits and ranking differ. |
 | URL classification and search routing | Input recognizes URLs, searches, and browser internal routes | Sebagian | `src/navigation.rs`; test URL edge cases and keyboard submission. |
-| Site information and connection details | Chrome provides a site identity/security popover and per-site permissions | Sebagian | `src/native_ui.rs`, `src/security/permissions.rs`; current indicators and controls differ. |
+| Site information and connection details | Chrome provides a site identity/security popover and per-site permissions | Sebagian | `src/native_ui.rs`, `src/security/permissions.rs`; the site panel is positioned from the address-bar identity control and its permission rows wrap in the responsive layout test. [`p0-site-panel-before.png`](p0-site-panel-before.png) records the pre-fix clipping. Matched Chrome geometry and post-fix screenshot are still needed. |
 | Back and forward controls | Navigate through WebView history, disabled at history boundaries | Sebagian | `src/browser.rs`, `src/native_ui.rs`; verify native history synchronization. |
 | Reload and stop loading | Reload control changes to stop during navigation | Sebagian | `src/native_ui.rs`, `src/tab_webview.rs`; dynamic icon/state parity needs testing. |
 | Home button | Optional toolbar home control navigates to configured home page | Sebagian | `src/native_ui.rs`, `src/vault/db.rs`; compare settings and behavior. |
 | Bookmark star | Toggle bookmark and expose saved state | Sebagian | `src/native_ui.rs`, `src/vault/db.rs`; persistence exists, visuals and dialog differ. |
 | Bookmarks bar | Chrome can show/hide a bar with folders and overflow | Sebagian | `src/native_ui.rs`, `src/vault/db.rs`; compare drag, folders, and overflow. |
 | Browser menu | Chrome menu groups common actions, settings, history, downloads, and help | Sebagian | `src/native_ui.rs`; item coverage and layout differ. |
-| Menu popover position | Menus float over page content without changing its layout | Sebagian | `src/native_ui.rs` now draws the permission prompt, find bar, and control panels as foreground areas. Focus, IME, DPI, multimonitor, and matched screenshot behavior remain unverified. |
+| Menu popover position | Menus float over page content without changing its layout | Sebagian | `src/native_ui.rs`, `src/native_graphics.rs`, `src/native_windows.rs`; Windows panels use an owned foreground surface. Responsive bounds are covered by `menu_fits_responsive_windows`; focus/IME, physical DPI transitions, multimonitor, and matched screenshot behavior remain unverified. |
 | Toolbar extensions control | Chrome exposes installed extensions and per-site access | Sebagian | `src/native_extensions.rs`, `src/native_ui.rs`; native Windows extension support only, not Chrome Web Store parity. |
 | Profile button and profile picker | Chrome shows profile identity and lets users switch/create profiles | Sebagian | `src/vault/db.rs`, `src/native_ui.rs`; local profile flows exist but differ in controls and lifecycle. |
 | Window sharing/QR/cast controls | Chrome exposes page sharing and supported device integrations | Belum | No equivalent complete surface found. |
-| Responsive narrow-window layout | Controls rearrange or overflow while remaining reachable | Sebagian | `src/native_ui.rs`; user screenshots show cramped tabs and responsive defects. No viewport matrix measured. |
+| Responsive narrow-window layout | Controls rearrange or overflow while remaining reachable | Sebagian | `src/native_ui.rs`; a geometry test covers six viewport sizes, four scale factors, and 1–100 tabs for menu and Windows site-settings panels. Full interaction and matched visual comparison remain unverified. |
 
 ## Browser workflows and pages
 

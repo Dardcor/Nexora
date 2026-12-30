@@ -522,12 +522,26 @@ impl NexoraDatabase {
     }
 
     pub fn query_history(&self, search_term: &str, limit: usize) -> SqlResult<Vec<HistoryRecord>> {
+        self.history_rows(search_term, limit, true)
+    }
+
+    pub fn visits(&self, search_term: &str, limit: usize) -> SqlResult<Vec<HistoryRecord>> {
+        self.history_rows(search_term, limit, false)
+    }
+
+    fn history_rows(
+        &self,
+        search_term: &str,
+        limit: usize,
+        grouped: bool,
+    ) -> SqlResult<Vec<HistoryRecord>> {
         let db = self.session.lock();
-        let mut stmt = db.conn.prepare(
+        let source = if grouped { "recent_history" } else { "history" };
+        let mut stmt = db.conn.prepare_cached(&format!(
             "SELECT id, url, title, visit_time, visit_count, space_id
-             FROM recent_history WHERE profile_id = ?1 AND (url LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\')
+             FROM {source} WHERE profile_id = ?1 AND (url LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\')
              ORDER BY visit_time DESC, id DESC LIMIT ?3",
-        )?;
+        ))?;
         let rows = stmt.query_map(
             params![
                 db.profile_id,
@@ -549,13 +563,7 @@ impl NexoraDatabase {
     }
 
     pub fn delete_history_item(&self, id: i64) -> SqlResult<()> {
-        let db = self.session.lock();
-        db.conn.execute(
-            "DELETE FROM history WHERE profile_id = ?1 AND url =
-             (SELECT url FROM history WHERE profile_id = ?1 AND id = ?2)",
-            params![db.profile_id, id],
-        )?;
-        Ok(())
+        self.delete_visits(&[id])
     }
 
     pub fn clear_history(&self) -> SqlResult<()> {
@@ -577,7 +585,7 @@ impl NexoraDatabase {
         Ok(())
     }
 
-    pub fn delete_history_urls(&self, ids: &[i64]) -> SqlResult<()> {
+    pub fn delete_visits(&self, ids: &[i64]) -> SqlResult<()> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -586,8 +594,7 @@ impl NexoraDatabase {
         let tx = db.conn.transaction()?;
         for &id in ids {
             tx.execute(
-                "DELETE FROM history WHERE profile_id = ?1 AND url =
-                 (SELECT url FROM history WHERE profile_id = ?1 AND id = ?2)",
+                "DELETE FROM history WHERE profile_id = ?1 AND id = ?2",
                 params![profile, id],
             )?;
         }
@@ -1168,6 +1175,11 @@ impl NexoraDatabase {
     }
 
     pub fn switch_profile(&self, id: &str) -> SqlResult<()> {
+        self.set_default_profile(id)?;
+        self.select_session_profile(id)
+    }
+
+    pub fn set_default_profile(&self, id: &str) -> SqlResult<()> {
         let mut db = self.session.lock();
         let tx = db
             .conn
@@ -1176,11 +1188,7 @@ impl NexoraDatabase {
         if tx.execute("UPDATE profiles SET is_active = 1 WHERE id = ?1", [id])? != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        tx.commit()?;
-        db.profile_id = id.to_owned();
-        drop(db);
-        self.settings_cache.write().clear();
-        Ok(())
+        tx.commit()
     }
 
     pub fn add_profile(
@@ -1234,6 +1242,7 @@ impl NexoraDatabase {
         if db.profile_id == id {
             return Ok(false);
         }
+        let profile = db.profile_id.clone();
         let tx = db.conn.transaction()?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
         if count <= 1 {
@@ -1254,6 +1263,11 @@ impl NexoraDatabase {
             tx.execute(&format!("DELETE FROM {table} WHERE profile_id = ?1"), [id])?;
         }
         let removed = tx.execute("DELETE FROM profiles WHERE id = ?1", [id])? > 0;
+        tx.execute(
+            "UPDATE profiles SET is_active = 1 WHERE id = ?1 AND NOT EXISTS
+             (SELECT 1 FROM profiles WHERE is_active = 1)",
+            [&profile],
+        )?;
         tx.commit()?;
         Ok(removed)
     }
@@ -1543,6 +1557,29 @@ mod tests {
         assert_eq!(db.get_setting("theme", "system"), "dark");
         db.remove_setting("theme").unwrap();
         assert_eq!(db.get_setting("theme", "system"), "system");
+    }
+
+    #[test]
+    fn deleting_visits_preserves_other_visits_and_profiles() {
+        let db = NexoraDatabase::init_in_memory().unwrap();
+        let original = db.get_active_profile().unwrap().unwrap().id;
+        for title in ["First", "Second", "Third"] {
+            db.record_visit("https://example.org/", title, "default")
+                .unwrap();
+        }
+        let visits = db.visits("", 10).unwrap();
+        assert_eq!(visits.len(), 3);
+        db.delete_history_item(visits[1].id).unwrap();
+        assert_eq!(db.visits("", 10).unwrap().len(), 2);
+        let other = db.add_profile("Work", "", "", "blue").unwrap();
+        db.set_default_profile(&other.id).unwrap();
+        assert_eq!(db.get_active_profile().unwrap().unwrap().id, original);
+        db.select_session_profile(&other.id).unwrap();
+        db.delete_visits(&[visits[0].id, visits[2].id]).unwrap();
+        db.select_session_profile(&original).unwrap();
+        assert_eq!(db.visits("", 10).unwrap().len(), 2);
+        db.delete_visits(&[visits[0].id, visits[2].id]).unwrap();
+        assert!(db.visits("", 10).unwrap().is_empty());
     }
 
     #[test]

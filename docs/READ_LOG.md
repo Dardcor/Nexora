@@ -103,7 +103,7 @@ This log records the complete tracked-file inventory at commit `f2b17ce27f89dcd3
 
 ## Comment scan
 
-The source review found no Rust, Java, Swift, C header, XML, Python, or shell line/block comments. Rust attributes such as `#[cfg]` and `#[derive]`, C and Inno Setup preprocessor directives, and the two shell shebangs are directives rather than source comments. Cargo lockfiles retain Cargo-generated header notices. The repository does not yet have the requested token-aware CI comment checker; adding one belongs to a later implementation phase.
+At the baseline commit, the source review found no Rust, Java, Swift, C header, XML, Python, or shell line/block comments. Rust attributes such as `#[cfg]` and `#[derive]`, C and Inno Setup preprocessor directives, and shell shebangs are directives rather than source comments. Cargo lockfiles retain Cargo-generated header notices. A token-aware Rust checker was added later and is enforced by both package workflows.
 
 ## Baseline observations
 
@@ -136,3 +136,25 @@ The source review found no Rust, Java, Swift, C header, XML, Python, or shell li
 | `src/downloads.rs` | 202 | 1–55 | Limited Windows Zone.Identifier content helpers to Windows builds and test builds after Linux CI reported dead-code warnings. |
 
 The GitHub Releases API for `v0.1.0` returned five install assets. The supplemental package workflow defines additional Windows, Linux, macOS, Android, and development-only iOS outputs. GitHub Actions run 38 passed source-policy, Android, Windows, Linux, and both macOS jobs. Supplemental run 13 passed source validation, Windows ARM64, Windows installers, Linux ARM64, both Fedora RPMs, and macOS universal/iOS development. Android failed because the tagged Android root `build.gradle` selected AGP 8.11.1, which is incompatible with Gradle 9.9.4. Updated the workflow to copy current `android/settings.gradle`, `android/build.gradle`, and `android/app/build.gradle` before assembly. The iOS limitation is supported by Apple's distribution documentation: registered-device IPA distribution requires signing and provisioning, while general beta/public distribution uses TestFlight or App Store Connect.
+
+## Working-tree review on 2026-12-30
+
+Re-read the changed files listed here after the browser UI, profile/history, security-event, and cross-platform bridge edits. The repository inventory count at this review is 101 tracked paths; generated target output and the untracked screenshot evidence are excluded.
+
+| Path | Lines | Review scope |
+|---|---:|---|
+| `Cargo.toml` | 56 | Release build profile. |
+| `android/native/src/lib.rs` | 265 | Visit deletion bridge and profile-scoped persistence. |
+| `ios/App/Browser.swift` | 296 | iOS history interaction and local persistence boundary. |
+| `ios/native/src/lib.rs` | 190 | iOS visit deletion bridge. |
+| `src/browser.rs` | 2053 | Owned browser windows, panel dismissal, profile routing, and browser actions. |
+| `src/commands.rs` | 258 | New browser actions and event payloads. |
+| `src/main.rs` | 238 | Windows overlay window and event routing. |
+| `src/native_graphics.rs` | 402 | Foreground surface lifecycle and repaint. |
+| `src/native_ui.rs` | 4575 | Site panel anchor, wrapped permission controls, menu/settings layout, and responsive geometry test. |
+| `src/native_windows.rs` | 776 | WebView focus and Escape handling, plus foreground overlay region. |
+| `src/tab_webview.rs` | 274 | WebView event hookup for panel dismissal. |
+| `src/vault/db.rs` | 1852 | Individual visit deletion and active/default profile semantics. |
+| `tools/check_rust_comments.rs` | 191 | Token-aware Rust comment scan and scanner tests. |
+
+Windows validation on this review: `cargo fmt --check`, `cargo test --locked` (63 tests), `cargo clippy --all-targets --locked -- -D warnings`, `cargo build --locked`, and the three comment-scanner tests passed. The scanner reported no Rust comments in the CI-scanned source paths. The UI test covers menu and site panels across the viewport/DPI/tab matrix recorded in `PROGRESS.md`; it does not establish pixel parity or validate mobile runtime behavior.

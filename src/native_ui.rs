@@ -33,6 +33,7 @@ enum Icon {
 #[derive(Clone, PartialEq, Eq)]
 enum Panel {
     Menu,
+    Tools,
     Profile,
     Tab(String),
     TabGroup(Option<String>, String),
@@ -78,6 +79,8 @@ const GROUP_COLORS: &[(&str, &str)] = &[
 ];
 
 pub struct NativeUi {
+    pub overlays: Vec<egui::Rect>,
+    site_anchor: Option<egui::Rect>,
     address: String,
     address_owner: String,
     address_url: String,
@@ -130,6 +133,8 @@ pub struct NativeUi {
 impl Default for NativeUi {
     fn default() -> Self {
         Self {
+            overlays: Vec::new(),
+            site_anchor: None,
             address: String::new(),
             address_owner: String::new(),
             address_url: String::new(),
@@ -390,6 +395,8 @@ impl NativeUi {
     }
 
     pub fn draw(&mut self, ctx: &Context, view: BrowserView<'_>) -> (f32, Vec<Action>) {
+        self.overlays.clear();
+        self.site_anchor = None;
         let previous_panel = self.panel.clone();
         let mut actions = Vec::new();
         let theme = view.db.get_setting("theme", "system");
@@ -465,7 +472,11 @@ impl NativeUi {
             self.address = address_text(&active.url);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.close_panel();
+            if self.panel.is_some() {
+                self.close_panel();
+            } else if self.find_open {
+                actions.push(Action::FindClose);
+            }
         }
         let width = ctx.content_rect().width();
         let mut bottom = 0.0;
@@ -499,7 +510,7 @@ impl NativeUi {
                         self.show_tabs();
                     }
                     let controls_width = if cfg!(target_os = "windows") {
-                        180.0
+                        156.0
                     } else {
                         0.0
                     };
@@ -631,6 +642,9 @@ impl NativeUi {
                                     egui::pos2(rect.left(), strip_bottom - 34.0),
                                     egui::pos2(rect.right(), strip_bottom),
                                 );
+                                if tab.is_active && !ui.clip_rect().contains_rect(rect) {
+                                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                }
                                 if !tab.is_active
                                     && (rect.left() < ui.clip_rect().left() - 0.5
                                         || rect.right() > ui.clip_rect().right() + 0.5)
@@ -879,7 +893,7 @@ impl NativeUi {
                     }
                     #[cfg(target_os = "windows")]
                     {
-                        let drag_width = (ui.available_width() - 141.0).max(0.0);
+                        let drag_width = (ui.available_width() - 153.0).max(0.0);
                         let drag =
                             ui.allocate_response(vec2(drag_width, 36.0), Sense::click_and_drag());
                         if drag.double_clicked() {
@@ -1024,6 +1038,7 @@ impl NativeUi {
                                 pill.left_center() + vec2(17.0, 0.0),
                                 vec2(28.0, 28.0),
                             );
+                            self.site_anchor = Some(site);
                             let sec_icon = if active.url.starts_with("https://") {
                                 Icon::Lock
                             } else {
@@ -1071,7 +1086,8 @@ impl NativeUi {
                                 .font(egui::FontId::proportional(14.0))
                                 .desired_width(input.width())
                                 .hint_text("Search or type a URL")
-                                .margin(vec2(0.0, 5.0)),
+                                .align(egui::Align2::LEFT_CENTER)
+                                .margin(vec2(0.0, 0.0)),
                         );
                         if edit.has_focus() {
                             ui.painter().rect_stroke(
@@ -1323,7 +1339,7 @@ impl NativeUi {
         if let Some((perm_id, origin, kind)) = view.pending_permission {
             let bounds = ctx.content_rect();
             let bar_width = (bounds.width() - 16.0).clamp(1.0, 620.0);
-            egui::Area::new(egui::Id::unique("permission_prompt"))
+            let overlay = egui::Area::new(egui::Id::unique("permission_prompt"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(bounds.left() + 8.0, bottom + 6.0))
                 .show(ctx, |ui| {
@@ -1370,13 +1386,14 @@ impl NativeUi {
                             }
                         });
                 });
+            self.overlays.push(overlay.response.rect);
         }
         if self.find_open {
             let bounds = ctx.content_rect();
             let find_width = (bounds.width() - 12.0).clamp(1.0, 440.0);
             let left = (bounds.right() - find_width - 6.0).max(bounds.left() + 6.0);
             let top = bottom + 6.0 + view.pending_permission_space();
-            egui::Area::new(egui::Id::unique("find_prompt"))
+            let overlay = egui::Area::new(egui::Id::unique("find_prompt"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(left, top))
                 .show(ctx, |ui| {
@@ -1384,8 +1401,8 @@ impl NativeUi {
                         .corner_radius(10.0)
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
-                            ui.set_width(find_width - 16.0);
-                            ui.horizontal_centered(|ui| {
+                            ui.set_width((find_width - 18.0).max(1.0));
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Find:");
                                 let edit = ui.add(
                                     egui::TextEdit::singleline(&mut self.find_text)
@@ -1418,6 +1435,7 @@ impl NativeUi {
                             });
                         });
                 });
+            self.overlays.push(overlay.response.rect);
         }
         egui::CentralPanel::default().show(ui, |ui| {
             if active.url == "nexora://home" && view.reader.is_none() && !view.private {
@@ -1508,7 +1526,15 @@ impl NativeUi {
         if self.panel.is_some() {
             let bounds = ctx.content_rect();
             let panel_width = self.panel_width().min((width - 12.0).max(1.0));
-            let left = if self.panel_aligns_right() {
+            #[cfg(target_os = "windows")]
+            let site_panel = self.panel == Some(Panel::Site);
+            #[cfg(not(target_os = "windows"))]
+            let site_panel = false;
+            let left = if site_panel {
+                self.site_anchor.map_or(bounds.left() + 8.0, |anchor| {
+                    anchor.left() - 36.0
+                })
+            } else if self.panel_aligns_right() {
                 bounds.right() - panel_width - 6.0
             } else {
                 bounds.left() + (width * 0.12).min(100.0)
@@ -1516,7 +1542,7 @@ impl NativeUi {
             let left = left.min((bounds.right() - panel_width - 6.0).max(bounds.left()));
             let top = (bottom + 6.0 + view.pending_permission_space()).min(bounds.bottom() - 24.0);
             let available_height = (bounds.bottom() - top - 12.0).max(24.0);
-            egui::Area::new(egui::Id::unique((
+            let overlay = egui::Area::new(egui::Id::unique((
                 "internal_popup",
                 self.panel.as_ref().map(std::mem::discriminant),
             )))
@@ -1528,6 +1554,10 @@ impl NativeUi {
             .show(ctx, |ui| {
                 self.draw_popup(ui, &view, &mut actions, panel_width, available_height);
             });
+            if overlay.response.clicked_elsewhere() && self.panel == previous_panel {
+                self.close_panel();
+            }
+            self.overlays.push(overlay.response.rect);
         }
         if self.panel != previous_panel {
             ctx.request_repaint();
@@ -1540,7 +1570,7 @@ impl NativeUi {
     fn panel_width(&self) -> f32 {
         match self.panel.as_ref() {
             Some(Panel::Suggestions) => 560.0,
-            Some(Panel::Menu | Panel::Profile | Panel::Downloads) => 340.0,
+            Some(Panel::Menu | Panel::Tools | Panel::Profile | Panel::Downloads) => 340.0,
             Some(Panel::Tab(_) | Panel::BookmarkBarItem(_)) => 300.0,
             _ => 380.0,
         }
@@ -1548,9 +1578,10 @@ impl NativeUi {
 
     fn panel_aligns_right(&self) -> bool {
         match self.panel.as_ref() {
-            Some(Panel::Menu | Panel::Profile | Panel::Tab(_) | Panel::Downloads) => true,
+            Some(
+                Panel::Menu | Panel::Tools | Panel::Profile | Panel::Tab(_) | Panel::Downloads,
+            ) => true,
             #[cfg(target_os = "windows")]
-            Some(Panel::Site) => true,
             #[cfg(target_os = "windows")]
             Some(Panel::Extensions) => true,
             _ => false,
@@ -1651,7 +1682,8 @@ impl NativeUi {
                 egui::ScrollArea::vertical()
                     .id_salt(self.panel.as_ref().map(std::mem::discriminant))
                     .min_scrolled_height(24.0)
-                    .max_height((height - 16.0).max(20.0))
+                    .max_height((height - 22.0).max(20.0))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| self.draw_panel(ui, view, actions));
             });
     }
@@ -1665,6 +1697,7 @@ impl NativeUi {
             ui.horizontal(|ui| {
                 ui.heading(match &panel {
                     Panel::Menu => "Nexora",
+                    Panel::Tools => "More tools",
                     Panel::Profile => "Profiles",
                     Panel::Tab(_) => "Tab options",
                     Panel::TabGroup(None, _) => "New tab group",
@@ -1778,31 +1811,8 @@ impl NativeUi {
                         actions.push(Action::Print);
                         self.close_panel();
                     }
-                    if menu_button(ui, "Save page as HTML", "Ctrl+S", true) {
-                        actions.push(Action::SavePage);
-                        self.close_panel();
-                    }
-                    if menu_button(ui, "Copy URL", "", true) {
-                        actions.push(Action::CopyUrl);
-                        self.close_panel();
-                    }
-                    #[cfg(target_os = "windows")]
-                    if menu_button(
-                        ui,
-                        if view.reader.is_some() {
-                            "Exit reader mode"
-                        } else {
-                            "Reader mode"
-                        },
-                        "Alt+R",
-                        true,
-                    ) {
-                        actions.push(Action::ToggleReader);
-                        self.close_panel();
-                    }
-                    if menu_button(ui, "Developer tools", "F12", true) {
-                        actions.push(Action::DevTools);
-                        self.close_panel();
+                    if menu_button(ui, "More tools", "›", true) {
+                        self.panel = Some(Panel::Tools);
                     }
                 }
                 if menu_button(ui, "Search tabs", "Ctrl+Shift+A", true) {
@@ -1824,6 +1834,37 @@ impl NativeUi {
                 ui.separator();
                 if menu_button(ui, "Exit", "Ctrl+Shift+W", true) {
                     actions.push(Action::CloseWindow);
+                    self.close_panel();
+                }
+            }
+            Panel::Tools => {
+                if menu_button(ui, "Back to menu", "", true) {
+                    self.panel = Some(Panel::Menu);
+                }
+                if menu_button(ui, "Save page as HTML", "Ctrl+S", true) {
+                    actions.push(Action::SavePage);
+                    self.close_panel();
+                }
+                if menu_button(ui, "Copy URL", "", true) {
+                    actions.push(Action::CopyUrl);
+                    self.close_panel();
+                }
+                #[cfg(target_os = "windows")]
+                if menu_button(
+                    ui,
+                    if view.reader.is_some() {
+                        "Exit reader mode"
+                    } else {
+                        "Reader mode"
+                    },
+                    "Alt+R",
+                    true,
+                ) {
+                    actions.push(Action::ToggleReader);
+                    self.close_panel();
+                }
+                if menu_button(ui, "Developer tools", "F12", true) {
+                    actions.push(Action::DevTools);
                     self.close_panel();
                 }
             }
@@ -1863,11 +1904,17 @@ impl NativeUi {
                     ui.weak(if view.private {
                         "Private local session"
                     } else {
-                        "Local SQLite profile"
+                        "Local profile · Website accounts are separate"
                     });
                     ui.add_space(8.0);
                 });
                 if let Some(cur) = current {
+                    if menu_button(ui, "Manage Google accounts", "", true) {
+                        actions.push(Action::NewTab(
+                            "https://accounts.google.com/AccountChooser".into(),
+                        ));
+                        self.close_panel();
+                    }
                     if menu_button(ui, "Edit current profile", "", true) {
                         self.draft_name = cur.name.clone();
                         self.draft_color = cur.color.clone();
@@ -1949,10 +1996,8 @@ impl NativeUi {
                 let shield = &view.security.shield;
                 let mut enabled = shield.site_enabled(&origin);
                 ui.add_enabled_ui(shield.is_enabled(), |ui| {
-                    if ui
-                        .checkbox(&mut enabled, "Block known trackers for this site")
-                        .changed()
-                    {
+                    let checkbox = ui.checkbox(&mut enabled, "Block known trackers for this site");
+                    if checkbox.changed() {
                         actions.push(Action::SetSiteShield {
                             origin: origin.clone(),
                             enabled,
@@ -1965,7 +2010,7 @@ impl NativeUi {
                 ui.separator();
                 for kind in PermissionKind::ALL {
                     let state = view.security.permissions.state(view.db, &origin, kind);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(kind.label());
                         for (option, label) in [
                             (PermissionState::Prompt, "Ask"),
@@ -2581,7 +2626,7 @@ impl NativeUi {
             self.limit = 50;
         }
         egui::ScrollArea::vertical()
-            .id_salt("page_scroll")
+            .id_salt(("page_scroll", page, view.tabs.active_id()))
             .show(ui, |ui| {
                 let mut contents = |ui: &mut Ui| {
                     ui.add_space(if page == "nexora://home" { 0.0 } else { 18.0 });
@@ -2618,6 +2663,7 @@ impl NativeUi {
                                     ui.allocate_exact_size(vec2(width, 42.0), Sense::hover());
                                 ui.painter()
                                     .rect_filled(bar, 21.0, ui.visuals().extreme_bg_color);
+                                let ink = ui.visuals().text_color();
                                 let mut search_ui =
                                     ui.new_child(egui::UiBuilder::new().max_rect(bar));
                                 let response = search_ui.put(
@@ -2627,7 +2673,9 @@ impl NativeUi {
                                     ),
                                     egui::TextEdit::singleline(&mut self.page_query)
                                         .frame(egui::Frame::NONE)
-                                        .margin(vec2(0.0, 8.0))
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .text_color(ink)
+                                        .margin(vec2(0.0, 0.0))
                                         .desired_width(width - 56.0)
                                         .hint_text("Search privately or enter a URL"),
                                 );
@@ -2641,7 +2689,7 @@ impl NativeUi {
                                     Sense::click(),
                                 );
                                 let center = icon.center() + vec2(-1.0, -1.0);
-                                let stroke = Stroke::new(1.8_f32, ui.visuals().text_color());
+                                let stroke = Stroke::new(1.8_f32, ink);
                                 ui.painter()
                                     .circle_stroke(center - vec2(1.5, 1.5), 5.5, stroke);
                                 ui.painter().line_segment(
@@ -2696,6 +2744,7 @@ impl NativeUi {
                                     ui.allocate_exact_size(vec2(width, 42.0), Sense::hover());
                                 ui.painter()
                                     .rect_filled(bar, 21.0, ui.visuals().extreme_bg_color);
+                                let ink = if ui.visuals().dark_mode { Color32::WHITE } else { Color32::from_rgb(32, 33, 36) };
                                 let mut search_ui =
                                     ui.new_child(egui::UiBuilder::new().max_rect(bar));
                                 let response = search_ui.put(
@@ -2705,9 +2754,11 @@ impl NativeUi {
                                     ),
                                     egui::TextEdit::singleline(&mut self.page_query)
                                         .frame(egui::Frame::NONE)
-                                        .margin(vec2(0.0, 8.0))
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .text_color(ink)
+                                        .margin(vec2(0.0, 0.0))
                                         .desired_width(width - 56.0)
-                                        .hint_text("Search the web"),
+                                        .hint_text(RichText::new("Search the web").color(ink)),
                                 );
                                 let icon = egui::Rect::from_center_size(
                                     bar.left_center() + vec2(21.0, 0.0),
@@ -2716,7 +2767,7 @@ impl NativeUi {
                                 let search =
                                     ui.interact(icon, ui.scope_id().with("home-search"), Sense::click());
                                 let center = icon.center() + vec2(-1.0, -1.0);
-                                let stroke = Stroke::new(1.8_f32, ui.visuals().text_color());
+                                let stroke = Stroke::new(1.8_f32, ink);
                                 ui.painter()
                                     .circle_stroke(center - vec2(1.5, 1.5), 5.5, stroke);
                                 ui.painter().line_segment(
@@ -2811,11 +2862,14 @@ impl NativeUi {
                             ui.heading(RichText::new("History").size(24.0));
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.add(
+                                if ui.add(
                                     egui::TextEdit::singleline(&mut self.page_query)
                                         .hint_text("Search history")
                                         .desired_width(ui.available_width().min(420.0)),
-                                );
+                                ).changed() {
+                                    self.selected_history.clear();
+                                    self.limit = 50;
+                                }
                                 if ui.button("Delete browsing data").clicked() {
                                     self.clear_data();
                                 }
@@ -2836,7 +2890,7 @@ impl NativeUi {
                             });
                             let records = view
                                 .db
-                                .query_history(&self.page_query, self.limit)
+                                .visits(&self.page_query, self.limit)
                                 .unwrap_or_default();
                             if records.is_empty() {
                                 ui.add_space(12.0);
@@ -2850,6 +2904,7 @@ impl NativeUi {
                             for record in &records {
                                 let (date, time) =
                                     chrono::DateTime::from_timestamp_millis(record.visit_time)
+                                        .map(|utc| utc.with_timezone(&chrono::Local))
                                         .map(|d| {
                                             (
                                                 d.format("%Y-%m-%d").to_string(),
@@ -2859,7 +2914,9 @@ impl NativeUi {
                                         .unwrap_or_default();
                                 if date != day {
                                     ui.separator();
+                                    ui.add_space(8.0);
                                     ui.strong(&date);
+                                    ui.add_space(6.0);
                                     day = date;
                                 }
                                 ui.horizontal(|ui| {
@@ -2872,25 +2929,35 @@ impl NativeUi {
                                         }
                                     }
                                     ui.weak(&time);
-                                    let title_resp = ui
-                                        .button(&record.title)
-                                        .on_hover_text(&record.url);
-                                    if title_resp.clicked() {
-                                        actions.push(Action::Navigate(record.url.clone()));
-                                    }
-                                    let short_url: String =
-                                        record.url.chars().take(52).collect();
-                                    ui.weak(short_url);
-                                    if ui.small_button("New tab").clicked() {
-                                        actions.push(Action::NewTab(record.url.clone()));
-                                    }
-                                    if ui.small_button("Incognito").clicked() {
-                                        actions.push(Action::OpenLinkPrivate(record.url.clone()));
-                                    }
-                                    if ui.small_button("Delete").clicked() {
-                                        self.selected_history.remove(&record.id);
-                                        actions.push(Action::DeleteHistory(record.id));
-                                    }
+                                    let host = url::Url::parse(&record.url).ok()
+                                        .and_then(|url| url.host_str().map(str::to_owned))
+                                        .unwrap_or_default();
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.push_id(record.id, |ui| ui.menu_button("•••", |ui| {
+                                            for (label, action) in [
+                                                ("Open in new tab", Action::NewTab(record.url.clone())),
+                                                ("Open in Incognito", Action::OpenLinkPrivate(record.url.clone())),
+                                                ("Delete visit", Action::DeleteHistory(record.id)),
+                                            ] {
+                                                if ui.button(label).clicked() {
+                                                    if matches!(action, Action::DeleteHistory(_)) {
+                                                        self.selected_history.remove(&record.id);
+                                                    }
+                                                    actions.push(action);
+                                                    ui.close();
+                                                }
+                                            }
+                                        }));
+                                        ui.vertical(|ui| {
+                                            ui.set_width(ui.available_width());
+                                            let title = if record.title.trim().is_empty() { &record.url } else { &record.title };
+                                            if ui.add(egui::Label::new(title).truncate().sense(Sense::click()))
+                                                .on_hover_text(&record.url).clicked() {
+                                                actions.push(Action::Navigate(record.url.clone()));
+                                            }
+                                            ui.add(egui::Label::new(RichText::new(host).weak().small()).truncate());
+                                        });
+                                    });
                                 });
                             }
                             if records.len() == self.limit && ui.button("Load more").clicked() {
@@ -3429,32 +3496,50 @@ impl NativeUi {
                 ("about", "About Nexora"),
             ]
         };
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_min_width(170.0);
-                ui.set_max_width(180.0);
-                for &(id, label) in sections {
-                    let selected = self.settings_section == id;
-                    if ui
-                        .add_sized(
-                            vec2(168.0, 30.0),
-                            egui::Button::selectable(selected, label),
-                        )
-                        .clicked()
-                    {
-                        self.settings_section = id.to_owned();
+        let compact = ui.available_width() < 620.0;
+        let layout = if compact {
+            egui::Layout::top_down(egui::Align::Min)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Min)
+        };
+        ui.with_layout(layout, |ui| {
+            if compact {
+                egui::ComboBox::from_id_salt("settings_navigation")
+                    .width(ui.available_width())
+                    .selected_text(sections.iter().find(|(id, _)| *id == self.settings_section).map_or("Settings", |s| s.1))
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in sections {
+                            ui.selectable_value(&mut self.settings_section, id.to_owned(), label);
+                        }
+                    });
+            } else {
+                ui.vertical(|ui| {
+                    ui.set_min_width(170.0);
+                    ui.set_max_width(180.0);
+                    for &(id, label) in sections {
+                        let selected = self.settings_section == id;
+                        if ui
+                            .add_sized(
+                                vec2(168.0, 30.0),
+                                egui::Button::selectable(selected, label),
+                            )
+                            .clicked()
+                        {
+                            self.settings_section = id.to_owned();
+                        }
                     }
-                }
-            });
+                });
+            }
             ui.separator();
             ui.vertical(|ui| {
-                ui.set_min_width((ui.available_width() - 8.0).max(200.0));
+                ui.set_width(ui.available_width().max(1.0));
+                ui.spacing_mut().item_spacing.y = 8.0;
                 match self.settings_section.as_str() {
                     "search" => {
                         ui.strong("Search engine");
                         ui.add_space(6.0);
                         let value = view.db.get_setting("search_engine", "google");
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Default search engine");
                             egui::ComboBox::from_id_salt("search_engine")
                                 .selected_text(&value)
@@ -3493,7 +3578,7 @@ impl NativeUi {
                         ui.strong("On startup");
                         ui.add_space(6.0);
                         let value = view.db.get_setting("startup", "restore");
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Startup behavior");
                             egui::ComboBox::from_id_salt("startup")
                                 .selected_text(&value)
@@ -3511,7 +3596,7 @@ impl NativeUi {
                                 });
                         });
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Home page:");
                             ui.label(view.db.get_setting("home_page", "nexora://home"));
                             if ui.button("Edit").clicked() {
@@ -3528,7 +3613,7 @@ impl NativeUi {
                             serde_json::from_str(&raw_pages).unwrap_or_default();
                         let mut remove_idx = None;
                         for (idx, page_url) in pages.iter().enumerate() {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(page_url);
                                 if ui.small_button("Remove").clicked() {
                                     remove_idx = Some(idx);
@@ -3544,11 +3629,11 @@ impl NativeUi {
                                 actions.push(Action::SetSetting("startup_pages".into(), json));
                             }
                         }
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.draft_startup_url)
                                     .hint_text("https://example.com or nexora://home")
-                                    .desired_width(280.0),
+                                    .desired_width(ui.available_width().min(280.0)),
                             );
                             let candidate = self.draft_startup_url.trim();
                             let valid = is_web_url(candidate) || internal_page(candidate);
@@ -3573,7 +3658,7 @@ impl NativeUi {
                         } else {
                             format!("Location: {current}")
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("Browse...").clicked() {
                                 actions.push(Action::PickDownloadFolder);
                             }
@@ -3598,7 +3683,7 @@ impl NativeUi {
                             ui.group(|ui| {
                                 ui.strong("Top blocked domains");
                                 for (domain, count) in top_domains {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label(domain);
                                         ui.weak(count.to_string());
                                     });
@@ -3668,7 +3753,7 @@ impl NativeUi {
                             ui.weak("No custom block rules added yet.");
                         } else {
                             for rule in rules {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(&rule);
                                     if ui.small_button("Remove").clicked() {
                                         actions.push(Action::RemoveBlockRule(rule));
@@ -3677,7 +3762,7 @@ impl NativeUi {
                             }
                         }
                         ui.separator();
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("Delete browsing data").clicked() {
                                 self.clear_data();
                             }
@@ -3693,7 +3778,7 @@ impl NativeUi {
                             ui.strong("Site permissions");
                             for kind in PermissionKind::ALL {
                                 let state = firewall.default_state(view.db, kind);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(kind.label());
                                     for (option, label) in [
                                         (PermissionState::Prompt, "Ask"),
@@ -3712,7 +3797,7 @@ impl NativeUi {
                                 });
                             }
                             for exception in firewall.exceptions(view.db).unwrap_or_default() {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(format!(
                                         "{} | {} | {:?}",
                                         exception.origin,
@@ -3757,7 +3842,7 @@ impl NativeUi {
                         ui.label("Storage: Local SQLite only (no cloud sync)");
                         ui.label(format!("Database: {}", view.db.db_path.display()));
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("Open shortcuts").clicked() {
                                 actions.push(Action::Navigate("nexora://shortcuts".into()));
                             }
@@ -3796,7 +3881,7 @@ impl NativeUi {
                             ),
                         ] {
                             let value = view.db.get_setting(key, default);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(label);
                                 egui::ComboBox::from_id_salt(key)
                                     .selected_text(setting_display_value(key, &value))
@@ -4418,6 +4503,93 @@ fn window_control(ui: &mut Ui, kind: u8) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_fits_responsive_windows() {
+        let db = NexoraDatabase::init_in_memory().unwrap();
+        let mut tabs = TabManager::new("prof-default");
+        let id = tabs.active_id().to_owned();
+        tabs.update(&id, |tab| tab.url = "https://example.org/".into());
+        let context = Context::default();
+        let mut ui = NativeUi::default();
+        let mut panels = vec![Panel::Menu];
+        #[cfg(target_os = "windows")]
+        panels.push(Panel::Site);
+        for count in [1, 10, 26, 50, 100] {
+            while tabs.records().len() < count {
+                tabs.create(
+                    "https://example.org/",
+                    "検索 نتائج · A long title for a narrow tab",
+                    None,
+                );
+            }
+            for panel in &panels {
+                ui.panel = Some(panel.clone());
+                for (width, height) in [
+                    (360., 480.),
+                    (500., 600.),
+                    (800., 600.),
+                    (1280., 720.),
+                    (1920., 1080.),
+                    (2560., 1440.),
+                ] {
+                    for scale in [1., 1.25, 1.5, 2.] {
+                        let screen =
+                            egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+                        context.set_pixels_per_point(scale);
+                        let view = BrowserView {
+                            tabs: &tabs,
+                            db: &db,
+                            #[cfg(target_os = "windows")]
+                            security: &nexora::security::NexoraSecurityManager::new(),
+                            private: count == 50,
+                            can_back: false,
+                            can_forward: false,
+                            #[cfg(target_os = "windows")]
+                            loading: false,
+                            system_dark: count != 10,
+                            audio: &Default::default(),
+                            reader: None,
+                            source: None,
+                            online_terms: &[],
+                            online_query: "",
+                            active_downloads: 0,
+                            #[cfg(target_os = "windows")]
+                            pending_permission: None,
+                            #[cfg(target_os = "windows")]
+                            extensions: &[],
+                            #[cfg(target_os = "windows")]
+                            extension_status: "",
+                            #[cfg(target_os = "windows")]
+                            extension_busy: false,
+                        };
+                        for _ in 0..3 {
+                            let input = egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            };
+                            context
+                                .run_pass(input, |ctx| {
+                                    ui.draw(ctx, view);
+                                })
+                                .drop_without_applying_deltas();
+                        }
+                        let panel_rect = *ui.overlays.last().unwrap();
+                        assert!(
+                            screen.expand(1.).contains_rect(panel_rect),
+                            "{screen:?} {panel_rect:?} {scale}"
+                        );
+                        #[cfg(target_os = "windows")]
+                        if *panel == Panel::Site {
+                            let anchor = ui.site_anchor.unwrap();
+                            assert!(panel_rect.left() <= anchor.left());
+                            assert!(panel_rect.left() >= screen.left() - 1.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn enter_submits_a_single_line_edit_after_focus_is_released() {

@@ -99,8 +99,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         None
     };
     let data_dir = data_dir.or_else(|| temporary_dir.clone());
+    #[cfg(target_os = "windows")]
+    let overlay = {
+        use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+        WindowBuilder::new()
+            .with_owner_window(window.hwnd())
+            .with_skip_taskbar(true)
+            .with_title("Nexora panel")
+            .with_decorations(false)
+            .with_visible(false)
+            .with_focused(false)
+            .with_focusable(true)
+            .with_inner_size(tao::dpi::PhysicalSize::new(1, 1))
+            .build(&event_loop)?
+    };
     let mut browser = browser::Browser::new(
-        window,
+        browser::BrowserWindows {
+            window,
+            #[cfg(target_os = "windows")]
+            overlay,
+        },
         proxy,
         private,
         !smoke && !private && !additional,
@@ -169,6 +187,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                     browser.window.request_redraw();
                 }
             }
+            #[cfg(target_os = "windows")]
+            Event::WindowEvent {
+                window_id, event, ..
+            } if window_id != browser.window.id() => browser.overlay_event(&event),
             Event::WindowEvent { event, .. } => {
                 match &event {
                     WindowEvent::CloseRequested => {
@@ -196,7 +218,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 browser.input(&event);
                 browser.window.request_redraw();
             }
-            Event::RedrawRequested(_) => {
+            Event::RedrawRequested(id) if id == browser.window.id() => {
                 if let Err(error) = browser.draw() {
                     eprintln!("Rendering failed: {error}");
                     browser.close_webviews();

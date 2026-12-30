@@ -72,7 +72,7 @@ fn dispatch(store: &mut Option<NexoraDatabase>, request: Request) -> Result<Valu
             db.record_visit(&url, &title, "personal")?;
             Ok(json!({}))
         }
-        Request::History => Ok(json!({"items":db.query_history("", 300)?})),
+        Request::History => Ok(json!({"items":db.visits("", 300)?})),
         Request::ClearHistory { hours } => {
             db.clear_browsing_data(hours, true, false)?;
             Ok(json!({}))

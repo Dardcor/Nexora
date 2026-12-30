@@ -21,7 +21,18 @@ use tao::{
     window::Window,
 };
 
+#[cfg(target_os = "windows")]
+struct Overlay {
+    surface: Surface<WindowSurface>,
+    window: Window,
+    rects: Vec<egui::Rect>,
+    dirty: bool,
+    origin: tao::dpi::PhysicalPosition<i32>,
+}
+
 pub struct NativeGraphics {
+    #[cfg(target_os = "windows")]
+    overlay: Overlay,
     painter: Painter,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
@@ -36,7 +47,10 @@ pub struct NativeGraphics {
 }
 
 impl NativeGraphics {
-    pub fn new(window: &Window) -> Result<Self, Box<dyn Error>> {
+    pub fn new(
+        window: &Window,
+        #[cfg(target_os = "windows")] overlay_window: Window,
+    ) -> Result<Self, Box<dyn Error>> {
         let raw_window = window.window_handle()?.as_raw();
         let raw_display = window.display_handle()?.as_raw();
         #[cfg(target_os = "windows")]
@@ -61,6 +75,22 @@ impl NativeGraphics {
             NonZeroU32::new(size.height.max(1)).unwrap(),
         );
         let surface = unsafe { display.create_window_surface(&config, &attributes)? };
+        #[cfg(target_os = "windows")]
+        let overlay = {
+            let one = NonZeroU32::MIN;
+            let attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(
+                overlay_window.window_handle()?.as_raw(),
+                one,
+                one,
+            );
+            Overlay {
+                surface: unsafe { display.create_window_surface(&config, &attrs)? },
+                window: overlay_window,
+                rects: Vec::new(),
+                dirty: true,
+                origin: Default::default(),
+            }
+        };
         let context = context.make_current(&surface)?;
         let gl = unsafe {
             glow::Context::from_loader_function(|name| {
@@ -70,6 +100,7 @@ impl NativeGraphics {
         };
         let painter = Painter::new(Arc::new(gl), "", None, false)?;
         let ui = egui::Context::default();
+        ui.options_mut(|options| options.zoom_with_keyboard = false);
         let system_font = {
             #[cfg(target_os = "windows")]
             {
@@ -116,6 +147,8 @@ impl NativeGraphics {
         let scale = window.scale_factor() as f32;
         ui.set_pixels_per_point(scale);
         Ok(Self {
+            #[cfg(target_os = "windows")]
+            overlay,
             painter,
             surface,
             context,
@@ -131,6 +164,10 @@ impl NativeGraphics {
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>, scale: f64) {
+        #[cfg(target_os = "windows")]
+        {
+            self.overlay.dirty = true;
+        }
         self.size = size;
         self.scale = scale as f32;
         self.ui.set_pixels_per_point(self.scale);
@@ -232,6 +269,11 @@ impl NativeGraphics {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn pointer(&self) -> egui::Pos2 {
+        self.pointer
+    }
+
     fn modifiers(&mut self, modifiers: ModifiersState) {
         self.modifiers = egui::Modifiers {
             alt: modifiers.alt_key(),
@@ -259,7 +301,8 @@ impl NativeGraphics {
 
     pub fn draw(
         &mut self,
-        draw: impl FnMut(&egui::Context),
+        #[cfg(target_os = "windows")] owner: &Window,
+        mut draw: impl FnMut(&egui::Context) -> Vec<egui::Rect>,
     ) -> Result<(String, Duration), Box<dyn Error>> {
         if self.size.width == 0 || self.size.height == 0 {
             return Ok((String::new(), Duration::MAX));
@@ -272,7 +315,10 @@ impl NativeGraphics {
             ),
         ));
         self.input.time = Some(self.started.elapsed().as_secs_f64());
-        let mut output = self.ui.run_pass(self.input.take(), draw);
+        let mut overlays = Vec::new();
+        let mut output = self
+            .ui
+            .run_pass(self.input.take(), |ctx| overlays = draw(ctx));
         let repaint = output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -303,6 +349,50 @@ impl NativeGraphics {
             encoder.write_header()?.write_image_data(&pixels)?;
         }
         self.surface.swap_buffers(&self.context)?;
+        #[cfg(target_os = "windows")]
+        {
+            use glutin::context::PossiblyCurrentGlContext;
+            let layer = &mut self.overlay;
+            if overlays.is_empty() {
+                if !layer.rects.is_empty() {
+                    use tao::platform::windows::WindowExtWindows;
+                    use windows::Win32::{
+                        Foundation::HWND,
+                        UI::WindowsAndMessaging::{ShowWindow, SW_HIDE},
+                    };
+                    unsafe {
+                        let _ = ShowWindow(HWND(layer.window.hwnd() as _), SW_HIDE);
+                    }
+                    layer.rects.clear();
+                }
+            } else {
+                let origin = owner.inner_position()?;
+                if layer.dirty || layer.rects != overlays || layer.origin != origin {
+                    layer.origin = origin;
+                    crate::native_windows::show_overlay(
+                        &layer.window,
+                        origin,
+                        self.size,
+                        self.scale,
+                        &overlays,
+                    )?;
+                    layer.surface.resize(
+                        &self.context,
+                        NonZeroU32::new(self.size.width.max(1)).unwrap(),
+                        NonZeroU32::new(self.size.height.max(1)).unwrap(),
+                    );
+                    layer.rects = overlays;
+                    layer.dirty = false;
+                }
+                self.context.make_current(&layer.surface)?;
+                self.painter.clear(size, [0.10, 0.11, 0.14, 1.0]);
+                self.painter
+                    .paint_primitives(size, output.pixels_per_point, &shapes);
+                let result = layer.surface.swap_buffers(&self.context);
+                self.context.make_current(&self.surface)?;
+                result?;
+            }
+        }
         let copied_text = output
             .platform_output
             .commands
