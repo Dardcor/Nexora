@@ -4512,9 +4512,10 @@ mod tests {
         tabs.update(&id, |tab| tab.url = "https://example.org/".into());
         let context = Context::default();
         let mut ui = NativeUi::default();
-        let mut panels = vec![Panel::Menu];
         #[cfg(target_os = "windows")]
-        panels.push(Panel::Site);
+        let panels = vec![Panel::Menu, Panel::Site];
+        #[cfg(not(target_os = "windows"))]
+        let panels = vec![Panel::Menu];
         for count in [1, 10, 26, 50, 100] {
             while tabs.records().len() < count {
                 tabs.create(
